@@ -1,6 +1,6 @@
 # 신선마켓 API 규격서
 
-> 버전 1.4 · 2026-12-23 · 운영에는 결제 키가 아직 없어 모의결제로 동작한다 · 소스와 격리 환경의 실제 응답을 기준으로 작성
+> 버전 1.5 · 2026-12-23 · 운영에는 결제 키가 아직 없어 모의결제로 동작한다 · 소스와 격리 환경의 실제 응답을 기준으로 작성
 > 함께 볼 문서: [DB 규격서](DB%20규격서.md)
 
 ## 1. 개요
@@ -50,7 +50,11 @@
 | 404 | 대상이 없음. 다른 회원의 주문·배송지·후기도 404 |
 | 409 | 현재 상태와 충돌(재고 부족, 중복, 금액 변경, 처리할 수 없는 주문 상태) |
 | 413 | 본문 또는 사진이 너무 큼 |
+| 429 | 비밀번호를 여러 번 틀림. 15분 뒤 다시 시도(1.5) |
 | 500 | 서버 오류 |
+
+### 1.5 로그인 시도 제한
+로그인, 비밀번호 변경, 탈퇴에서 비밀번호를 틀린 횟수를 15분 단위로 센다. 한 접속 주소에서 한 계정 5번, 한 계정 전체 20번, 한 주소 전체 50번을 넘으면 맞는 비밀번호도 429로 거절한다. 성공하면 그 계정의 횟수를 지운다. 접속 주소는 `X-Forwarded-For`를 오른쪽부터 읽어 우리 proxy·WAF를 건너뛴 첫 주소다.
 
 없는 주소는 Tomcat의 HTML 404를 돌려주므로, 응답을 해석하기 전에 `Content-Type`을 확인한다.
 
@@ -89,10 +93,19 @@
 | POST | `/api/payments/confirm` | 결제 승인 | 필요 |
 | POST | `/api/orders/{id}/cancel` | 주문 취소 | 필요 |
 | POST | `/api/orders/{id}/confirm` | 구매확정 | 필요 |
+| POST | `/api/orders/{id}/return` | 반품 신청 | 필요 |
+| POST | `/api/orders/{id}/return/withdraw` | 반품 철회 | 필요 |
 | GET | `/api/reviews?productId=` | 상품 후기 | — |
 | GET | `/api/reviews/mine` | 후기 작성 대상과 내 후기 | 필요 |
 | POST | `/api/reviews` | 후기 작성 | 필요 |
+| POST | `/api/reviews/{id}/images` | 후기 사진 추가 | 필요 |
+| GET | `/api/review-images/{id}` | 후기 사진 | — |
 | POST | `/api/reviews/{id}/delete` | 후기 삭제 | 필요 |
+| GET | `/api/notices` | 알림 목록 | 필요 |
+| GET | `/api/notices/unread` | 읽지 않은 알림 수 | 필요 |
+| POST | `/api/notices/read` | 알림 읽음 처리 | 필요 |
+| GET | `/api/restock` | 신청한 재입고 알림 | 필요 |
+| POST | `/api/restock` | 재입고 알림 신청·취소 | 필요 |
 | GET | `/api/wishlist` | 찜 목록 | 필요 |
 | POST | `/api/wishlist` | 찜 추가·해제 | 필요 |
 | GET | `/api/coupons` | 발급 중인 쿠폰 | — |
@@ -237,13 +250,13 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 ```
 
 ### POST `/api/auth/password`
-요청: `current`(현재 비밀번호), `next`(새 비밀번호, 가입과 같은 규칙). 응답 `{"ok":true}`. 오류: 400
+요청: `current`(현재 비밀번호), `next`(새 비밀번호, 가입과 같은 규칙). 응답 `{"ok":true}`. 오류: 400, 429
 
 ### POST `/api/auth/agreements`
 요청: `agreements`(바꿀 항목만). 필수 약관은 철회할 수 없고, 처리 후에도 빠진 필수 약관이 있으면 400이다. 응답은 `me`와 같다.
 
 ### POST `/api/auth/withdraw`
-요청: `password`. 회원정보를 익명으로 바꾸고 배송지·찜·장바구니를 지운다. 주문 기록은 남긴다. 다른 기기의 로그인도 무효가 된다. 응답 `{"ok":true}`. 오류: 400 비밀번호 불일치, 403 판매자·관리자, 409 진행 중인 주문이 있음
+요청: `password`. 회원정보를 익명으로 바꾸고 배송지·찜·장바구니를 지운다. 주문 기록은 남긴다. 다른 기기의 로그인도 무효가 된다. 응답 `{"ok":true}`. 오류: 400 비밀번호 불일치, 403 판매자·관리자, 409 진행 중인 주문이나 반품이 있음, 429
 
 ## 4. 분류·상품
 
@@ -532,6 +545,15 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
     "status": "done", // DB 규격서 4.18
     "method": "토스페이",
     "approved_at": "2026-12-23 00:16"
+  },
+  "returnable": false, // 지금 반품을 신청할 수 있는지
+  "return_request": { // 최근 반품. 없으면 이 항목이 없다
+    "status": "collecting", // DB 규격서 4.20
+    "reason": "damaged",
+    "detail": "포장이 터져 있었어요",
+    "admin_note": "내일 택배 기사가 방문합니다",
+    "created_at": "2026-12-25 10:00",
+    "updated_at": "2026-12-25 11:30"
   }
 }
 ```
@@ -551,7 +573,7 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 ```
 
 ### 6.6 POST `/api/orders/{id}/confirm`
-`shipped` 주문만 구매확정한다. 본문은 `{}`. 오류: 404, 409 배송 중이 아님
+`shipped` 주문만 구매확정한다. 본문은 `{}`. 오류: 404, 409 배송 중이 아님·반품 진행 중
 
 ```jsonc
 // 200
@@ -582,6 +604,15 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 마지막 결제 시도에서 45분이 지난 미결제 주문은 자동으로 취소된다.
 
 **POST `/api/internal/orders/{id}/cancel`** — 관리자 서버(`172.16.120.14`) 전용. 배송 중인 주문도 취소한다. 다른 주소에서 부르면 403이고 WAF에서도 막는다. 응답은 6.5와 같다.
+
+### 6.8 반품
+주문 전체를 반품한다. `shipped`이거나 구매확정 후 7일 안인 주문만, 주문마다 3번까지 신청할 수 있다.
+
+**POST `/api/orders/{id}/return`** — `reason`(`damaged` 파손, `wrong` 다른 상품, `quality` 품질, `changed` 단순 변심), `detail`(500자까지. `changed`가 아니면 5자 이상). 응답 201 `{"id":48,"status":"requested"}`. 오류: 400, 404, 409 신청할 수 없는 상태·기간 지남·이미 진행 중·횟수 초과
+
+**POST `/api/orders/{id}/return/withdraw`** — 본문 `{}`. 관리자가 승인하기 전에만 철회한다. 오류: 404, 409
+
+**POST `/api/internal/orders/{id}/refund`** — 관리자 서버 전용. 회수 중인 반품을 환불하고 주문을 `returned`로 바꾼다. 200 `{"id":48,"status":"returned"}`, 202 `{"id":48,"status":"refunding"}`(결제사 응답을 받지 못해 1분마다 확인), 409 회수 중이 아님·결제사가 거절(회수 중으로 남는다), 503 결제 연동이 꺼짐
 
 ## 7. 후기
 
@@ -629,8 +660,20 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 }
 ```
 
+### POST `/api/reviews/{id}/images`
+`multipart/form-data`의 `file` 한 장(JPG·PNG, 5MB까지. proxy를 거치면 1MB까지). 본인 후기에 3장까지 붙인다. 서버가 긴 변 1200px JPEG로 다시 저장한다. 응답 201 `{"id":3}`. 오류: 400 사진이 아님, 404 본인 후기가 아님, 409 3장 초과, 413
+
+후기 조회 응답의 `images`는 사진 번호 배열이며 `GET /api/review-images/{번호}`로 읽는다.
+
 ### POST `/api/reviews/{id}/delete`
 본문은 `{}`. 본인 후기만 지운다. 응답 `{"ok":true}`, 오류: 404
+
+### 알림과 재입고
+- `GET /api/notices`: 최근 50건. `id`, `title`, `link`(화면 주소 `#/…`), `unread`(1/0), `created_at`. 90일이 지나면 지운다
+- `GET /api/notices/unread`: `{"unread":2}`
+- `POST /api/notices/read`: `{"upTo":15}`. 그 번호까지 읽음으로 바꾸고 남은 수를 돌려준다
+- `GET /api/restock`: `[{"productId":9,"name":"완도 활전복 5미"}]`
+- `POST /api/restock`: `{"productId":9,"on":true}`. 응답은 위 목록과 같다. 회원당 50개까지. 재고가 생기면 1분 안에 알림함으로 한 번 보내고 신청을 지운다. 오류: 404 없는 상품, 409 지금 살 수 있는 상품·개수 초과
 
 ## 8. 찜
 
@@ -830,7 +873,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 ```
 
 ### GET `/api/seller/orders`
-내 상품이 든 최근 주문 200건. 결제하지 않은(`pending`) 주문은 나오지 않는다. 다른 판매자의 품목은 빼고 보낸다. 받는 분 정보(`receiver_*`, `delivery_note`)는 `paid`·`shipped` 주문에만 들어 있다.
+내 상품이 든 최근 주문 200건. 결제하지 않은(`pending`) 주문은 나오지 않는다. 다른 판매자의 품목은 빼고 보낸다. 반품한 적이 있으면 `return_status`에 최근 반품 상태가 들어 있다. 받는 분 정보(`receiver_*`, `delivery_note`)는 `paid`·`shipped` 주문에만 들어 있다.
 
 ```jsonc
 // 200
@@ -853,7 +896,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 본문 `{}`. `paid` 주문을 `shipped`로 바꾼다. 응답 `{"id":31,"status":"shipped"}`. 오류: 404 내 상품이 없는 주문, 409 다른 판매자의 상품이 함께 있음(관리자가 처리) 또는 발송 대기 상태가 아님·결제 취소 처리 중
 
 ### GET `/api/seller/reviews`
-내 상품의 최근 후기 200건. 필드는 `id`, `productId`, `name`, `rating`, `content`, `author`(가운데를 가린 이름), `created_at`
+내 상품의 최근 후기 200건. 필드는 `id`, `productId`, `name`, `rating`, `content`, `author`(가운데를 가린 이름), `created_at`, `images`(사진 번호 배열)
 
 ### GET `/api/seller/questions`
 답변하지 않은 문의가 먼저 나온다. 200건까지.
@@ -881,9 +924,9 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | 구분 | 내용 |
 |---|---|
 | 보안 | 분류·장바구니 API와 상태 확인은 500 응답에 내부 오류 문구를 그대로 담는다 |
-| 보안 | 로그인 실패 횟수를 제한하지 않는다. 이메일·휴대폰의 본인 확인도 하지 않는다 |
+| 보안 | 이메일·휴대폰의 본인 확인을 하지 않는다 |
 | 보안 | WAF 오탐: SQL 단어가 든 문의·후기·상품 설명이 403으로 막힐 수 있다 |
-| 기능 | 결제는 테스트 결제(또는 모의결제)만 지원한다. 부분 취소와 웹훅 수신은 없다 |
+| 기능 | 결제는 테스트 결제(또는 모의결제)만 지원한다. 일부 상품만 취소·반품하는 기능, 교환, 웹훅 수신은 없다 |
 | 기능 | 상품·주문 목록에 페이지 나누기가 없다 |
 
 ## 부록. 관리자 화면 요청
@@ -896,6 +939,8 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | (모든 페이지) | — | `logout` | 로그아웃 |
 | `orders.php?status·q·from·to·page` | `ship` | `ids[]` | 주문 검색. 선택한 주문 일괄 발송 |
 | `order.php?id` | `paid`(발송 취소)·`shipped`·`done`·`cancelled` | — | 주문·결제 상세와 상태 변경. 결제 대기를 직접 결제완료로 바꿀 수 없다. 취소는 API 서버가 환불까지 처리한다. 취소 시 재고·쿠폰·적립금 복원, 구매확정 시 적립 |
+| `order.php?id` | `return_accept`, `return_reject`, `return_refund` | `note`(승인 안내·거절 사유, 300자) | 반품 회수 승인, 거절, 상품 확인 후 환불 |
+| `returns.php?tab·page` | — | — | 반품 목록: 처리할 반품, 환불 중, 끝난 반품 |
 | `products.php?q·cat·state·page` | `quick` | `id`, `price`, `stock` | 상품 검색, 가격·재고 수정 |
 | `product.php[?id]` | `save` | `category_id`, `seller_id`, `name`, `description`, `price`, `original_price`, `stock`, 상품정보 고시 6개, `detail` | 상품 등록·수정 |
 | `product.php?id` | `delete`, `photo_delete` | `image`(사진) | 상품 삭제(주문 내역이 있으면 거절), 사진 삭제 |
@@ -904,7 +949,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | `coupons.php` | `add`, `on`, `off` | `code`, `name`, `type`, `value`, `min_amount`, `max_discount`, `starts`, `ends` | 쿠폰 발급·중지·재개 |
 | `feedback.php?tab·wait·page` | `answer`, `review_delete` | `id`, `answer` | 문의 답변, 후기 삭제 |
 
-상태 변경 순서: 결제 대기 → 발송 대기 → 배송중 → 구매확정. 배송중은 발송 전으로 되돌릴 수 있고, 취소는 구매확정 전까지 가능하다.
+상태 변경 순서: 결제 대기 → 발송 대기 → 배송중 → 구매확정. 배송중은 발송 전으로 되돌릴 수 있고, 취소는 구매확정 전까지 가능하다. 반품이 진행 중이면 상태를 바꿀 수 없다. 로그인은 접속 주소마다 15분에 5번까지 틀릴 수 있다.
 
 ## 변경 이력
 
@@ -917,3 +962,4 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | 2026-12-23 | 1.2: 약관·동의·탈퇴, 우편번호·상세주소, 상품 상세정보·사진·문의, 판매자 상품 편집 추가. 가입·주문·배송지 필수 항목 변경 |
 | 2026-12-23 | 1.3: 판매자 주문·발송·현황·후기 API 추가. 상품 등록 시 상품정보 고시 6개 필수, 수정 시 분류 변경 가능. 관리자 화면 개편 |
 | 2026-12-23 | 1.4: 테스트 결제 승인·재결제·환불, 관리자용 내부 취소 API 추가. 주문 응답에 `payment` 추가 |
+| 2026-12-23 | 1.5: 반품, 알림, 재입고 알림, 후기 사진, 로그인 시도 제한(429) 추가 |

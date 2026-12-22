@@ -1,6 +1,6 @@
 # 신선마켓 DB 규격서
 
-> 버전 1.1 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
+> 버전 1.2 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
 > 함께 볼 문서: [API 규격서](API%20규격서.md)
 
 ## 1. 개요
@@ -13,7 +13,7 @@
 | 문자셋 | `utf8mb4`, 테이블 정렬 `utf8mb4_unicode_ci` |
 | 접속 계정 | `fresh_admin` (`fresh_db` 전체 권한). 비밀번호는 문서에 적지 않는다 |
 | 접속하는 서버 | fresh-shopapi(`172.16.120.13`), admin(`172.16.120.14`) |
-| 테이블 | 19개. 트리거·저장 프로시저 없음 |
+| 테이블 | 24개. 트리거·저장 프로시저 없음 |
 
 **공통 규칙**
 - 금액은 모두 원 단위 `int`다.
@@ -49,6 +49,11 @@ erDiagram
   products ||--o{ product_images : product_id
   members ||--o{ product_questions : member_id
   products ||--o{ product_questions : product_id
+  orders ||--o{ return_requests : order_id
+  members ||--o{ notices : member_id
+  members ||--o{ restock_alerts : member_id
+  products ||--o{ restock_alerts : product_id
+  reviews ||--o{ review_images : review_id
 ```
 
 `orders.member_coupon_id` → `member_coupons.id`는 논리적 참조이며 FK 제약이 없다.
@@ -61,15 +66,17 @@ erDiagram
 |---|---|---|
 | `pending` | 결제 대기 | `paid`(결제사 승인), `cancelled`(구매자·관리자, 45분 지나면 자동) |
 | `paid` | 결제 완료. 모의결제와 0원 주문은 처음부터 이 상태 | `shipped`(관리자·판매자), `cancelled`(구매자·관리자) |
-| `shipped` | 배송 중 | `done`(구매자 구매확정·관리자), `paid`(관리자, 발송 취소), `cancelled`(관리자) |
-| `done` | 구매확정 | 없음 |
+| `shipped` | 배송 중 | `done`(구매자 구매확정·관리자), `paid`(관리자, 발송 취소), `cancelled`(관리자), `returned`(반품 환불) |
+| `done` | 구매확정 | `returned`(반품 환불) |
 | `cancelled` | 취소 | 없음 |
+| `returned` | 반품 완료 | 없음 |
 
 관리자 화면은 위 표의 순서로만 상태를 바꾼다(`app/admin/common_orders.php`). DB 자체에는 순서 제한이 없다.
 
 - 결제가 `confirming`·`unknown`·`canceling`인 동안에는 주문 상태를 바꾸지 않는다.
 - 취소: 승인된 결제는 환불이 끝난 뒤 취소한다. 재고, 쿠폰(`used_at`), 사용한 적립금을 복원한다.
 - 구매확정: `(total_amount - shipping_fee)`의 1%(원 미만 버림)를 적립한다.
+- 반품: 환불이 끝난 뒤 `returned`로 바꾼다. 쿠폰과 사용한 적립금을 복원하고 구매확정으로 준 적립금은 잔액 안에서 회수한다. 재고는 늘리지 않는다. 반품이 진행 중이면 다른 상태로 바꾸지 않는다.
 
 ## 4. 테이블
 
@@ -133,7 +140,7 @@ erDiagram
 | `receiver_name` | `varchar(100)` | 허용 | — | 받는 사람 |
 | `receiver_phone` | `varchar(30)` | 허용 | — | 받는 사람 연락처 |
 | `receiver_address` | `varchar(255)` | 허용 | — | 배송 주소 |
-| `status` | `enum('pending', 'paid', 'shipped', 'done', 'cancelled')` | 불가 | `pending` | 주문 상태(3장 참고) |
+| `status` | `enum('pending', 'paid', 'shipped', 'done', 'cancelled', 'returned')` | 불가 | `pending` | 주문 상태(3장 참고) |
 | `payment_method` | `varchar(20)` | 불가 | `mock` | 결제 방식. `mock` 모의결제, `toss` 토스페이먼츠, `free` 전액 할인 |
 | `total_amount` | `int` | 불가 | `0` | 최종 결제 금액(원) |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 주문 시각 |
@@ -147,6 +154,8 @@ erDiagram
 | `receiver_address2` | `varchar(100)` | 허용 | — | 상세주소 |
 | `delivery_note` | `varchar(100)` | 허용 | — | 배송 요청사항 |
 | `agreed_at` | `datetime` | 허용 | — | 주문 내용 확인·결제 동의 시각 |
+| `shipped_at` | `datetime` | 허용 | — | 발송 시각. 이 컬럼을 만들기 전 주문은 2026-12-23 적용 시각 |
+| `done_at` | `datetime` | 허용 | — | 구매확정 시각. 반품 기간(7일)의 기준 |
 
 인덱스: `fk_orders_member`(member_id)
 
@@ -386,6 +395,51 @@ NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한�
 
 인덱스: `ix_pe_payment`(payment_id, id)
 
+### 4.20 `return_requests` — 반품
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `order_id` FK | `int` | 불가 | — | 주문 → `orders.id` |
+| `status` | `enum` | 불가 | `requested` | 아래 표 |
+| `reason` | `enum('damaged', 'wrong', 'quality', 'changed')` | 불가 | — | 파손, 다른 상품, 품질, 단순 변심 |
+| `detail` | `varchar(500)` | 불가 | 빈 문자열 | 구매자가 쓴 내용 |
+| `admin_note` | `varchar(300)` | 허용 | — | 회수 안내 또는 거절 사유. 구매자에게 보인다 |
+| `created_at` / `updated_at` | `datetime` | 불가 | 현재 시각 | 신청 / 마지막 처리 시각 |
+
+| 상태 | 의미 |
+|---|---|
+| `requested` → `collecting` | 신청 → 관리자가 승인해 회수 중 |
+| `refunding` → `refunded` | 환불 요청 중 → 환불 완료. 결제사가 거절하면 `collecting`으로 돌아간다 |
+| `rejected` / `withdrawn` | 관리자 거절 / 구매자 철회 |
+
+인덱스: `ix_rr_order`(order_id, id), `ix_rr_status`(status, id). 한 주문에 진행 중인 반품은 하나이며 주문 행을 잠가 지킨다.
+
+### 4.21 `notices` — 구매자 알림
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `member_id` FK | `int` | 불가 | — | 받는 회원 → `members.id` |
+| `title` | `varchar(200)` | 불가 | — | 문구 |
+| `link` | `varchar(100)` | 불가 | — | 쇼핑몰 화면 주소(`#/orders` 등) |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 90일이 지나면 지운다 |
+| `read_at` | `datetime` | 허용 | — | 읽은 시각 |
+
+인덱스: `ix_nt_member`(member_id, id), `ix_nt_created`(created_at)
+
+### 4.22 `restock_alerts` — 재입고 알림 신청
+
+`member_id`, `product_id`(함께 **PK**, 각각 FK), `created_at`. 재고가 생기면 알림을 보내고 행을 지운다. 상품을 지우면 함께 지워진다.
+
+### 4.23 `review_images` — 후기 사진
+
+`id` **PK**, `review_id` FK(후기를 지우면 함께 지워짐), `data` `mediumblob`(JPEG, 긴 변 1200px 이하), `created_at`. 후기마다 3장까지(API에서 검사). 인덱스: `ix_ri_review`(review_id, id)
+
+### 4.24 `login_attempts` — 로그인 실패 기록
+
+`id` **PK**, `k` `char(64)`(계정·접속 주소의 SHA-256), `created_at`. 이메일과 주소를 그대로 저장하지 않으며 하루 뒤 지운다. 관리자 로그인도 이 표를 쓴다. 인덱스: `ix_la_key`(k, created_at), `ix_la_created`(created_at)
+
 ## 5. 트랜잭션과 잠금
 
 API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다. 주문·취소·구매확정은 교착 상태를 막기 위해 아래 순서로 `FOR UPDATE` 잠금 또는 갱신을 한다. DB를 직접 다루는 코드를 추가할 때도 같은 순서를 지킨다.
@@ -409,6 +463,7 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 3. `app/db/migrations/2026-12-22-phase2.sql`
 4. `app/db/migrations/2026-12-22-phase3.sql`
 5. `app/db/migrations/2026-12-23-payments.sql`
+6. `app/db/migrations/2026-12-23-phase5.sql`
 
 | 날짜 | 파일 | 내용 |
 |---|---|---|
@@ -417,3 +472,4 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 | 2026-12-22 | `migrations/2026-12-22-phase2.sql` | 할인가, 주문 금액 내역, 테이블 6개 추가 |
 | 2026-12-23 | `migrations/2026-12-22-phase3.sql` | 생년월일·탈퇴, 우편번호·상세주소·배송 요청·주문 동의, 테이블 5개 추가 |
 | 2026-12-23 | `migrations/2026-12-23-payments.sql` | 결제 시도와 처리 이력 테이블 2개 추가 |
+| 2026-12-23 | `migrations/2026-12-23-phase5.sql` | 주문에 `returned` 상태와 발송·구매확정 시각, 테이블 5개 추가 |
