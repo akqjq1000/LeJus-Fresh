@@ -1,0 +1,7 @@
+# 소스코드와 서버 설정은 GitHub에 올리지 않는다 (작업 PC에만 보관)
+/app/
+
+# 비밀값과 빌드 산출물
+config.php
+pay.properties
+*.war
