@@ -1,6 +1,6 @@
 # 신선마켓 DB 규격서
 
-> 버전 1.0 · 2026-12-22 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
+> 버전 1.1 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
 > 함께 볼 문서: [API 규격서](API%20규격서.md)
 
 ## 1. 개요
@@ -13,7 +13,7 @@
 | 문자셋 | `utf8mb4`, 테이블 정렬 `utf8mb4_unicode_ci` |
 | 접속 계정 | `fresh_admin` (`fresh_db` 전체 권한). 비밀번호는 문서에 적지 않는다 |
 | 접속하는 서버 | fresh-shopapi(`172.16.120.13`), admin(`172.16.120.14`) |
-| 테이블 | 12개. 트리거·저장 프로시저 없음 |
+| 테이블 | 19개. 트리거·저장 프로시저 없음 |
 
 **공통 규칙**
 - 금액은 모두 원 단위 `int`다.
@@ -28,6 +28,8 @@ erDiagram
   members ||--o{ products : seller_id
   members ||--o{ orders : member_id
   orders ||--o{ order_items : order_id
+  orders ||--o{ payments : order_id
+  payments ||--o{ payment_events : payment_id
   products ||--o{ order_items : product_id
   members ||--o{ cart_items : member_id
   products ||--o{ cart_items : product_id
@@ -40,23 +42,33 @@ erDiagram
   members ||--o{ point_ledger : member_id
   orders ||--o{ point_ledger : order_id
   members ||--o{ addresses : member_id
+  members ||--o{ member_agreements : member_id
+  policies ||--o{ member_agreements : code
+  policies ||--o{ member_agreements : version
+  products ||--o{ product_details : product_id
+  products ||--o{ product_images : product_id
+  members ||--o{ product_questions : member_id
+  products ||--o{ product_questions : product_id
 ```
 
 `orders.member_coupon_id` → `member_coupons.id`는 논리적 참조이며 FK 제약이 없다.
 
 ## 3. 주문 상태
 
+> 결제 키를 등록하기 전에는 모의결제로 동작해 `payments`에 행이 생기지 않는다.
+
 | 값 | 의미 | 다음 상태 |
 |---|---|---|
-| `pending` | 결제 대기. 현재 API는 만들지 않음 | `paid`(관리자), `cancelled`(구매자·관리자) |
-| `paid` | 결제 완료. 주문 생성 시 상태 | `shipped`(관리자), `cancelled`(구매자·관리자) |
-| `shipped` | 배송 중 | `done`(구매자 구매확정·관리자), `cancelled`(관리자) |
+| `pending` | 결제 대기 | `paid`(결제사 승인), `cancelled`(구매자·관리자, 45분 지나면 자동) |
+| `paid` | 결제 완료. 모의결제와 0원 주문은 처음부터 이 상태 | `shipped`(관리자·판매자), `cancelled`(구매자·관리자) |
+| `shipped` | 배송 중 | `done`(구매자 구매확정·관리자), `paid`(관리자, 발송 취소), `cancelled`(관리자) |
 | `done` | 구매확정 | 없음 |
 | `cancelled` | 취소 | 없음 |
 
-관리자 화면은 `pending`·`paid`·`shipped` 사이의 변경 순서를 제한하지 않는다. 예를 들어 `paid`에서 바로 `done`으로 바꿀 수 있다.
+관리자 화면은 위 표의 순서로만 상태를 바꾼다(`app/admin/common_orders.php`). DB 자체에는 순서 제한이 없다.
 
-- 취소: 재고, 쿠폰(`used_at`), 사용한 적립금을 복원한다.
+- 결제가 `confirming`·`unknown`·`canceling`인 동안에는 주문 상태를 바꾸지 않는다.
+- 취소: 승인된 결제는 환불이 끝난 뒤 취소한다. 재고, 쿠폰(`used_at`), 사용한 적립금을 복원한다.
 - 구매확정: `(total_amount - shipping_fee)`의 1%(원 미만 버림)를 적립한다.
 
 ## 4. 테이블
@@ -86,10 +98,12 @@ erDiagram
 | `address` | `varchar(255)` | 허용 | — | 주소. 현재 API에서 쓰지 않음(배송지는 `addresses`) |
 | `role` | `enum('customer', 'seller', 'admin')` | 불가 | `customer` | 역할. API 가입은 항상 `customer` |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 가입 시각 |
+| `birth_date` | `date` | 허용 | — | 생년월일(선택 입력) |
+| `withdrawn_at` | `datetime` | 허용 | — | 탈퇴 시각. NULL이면 이용 중 |
 
 인덱스: UNIQUE `email`(email)
 
-관리자 페이지 로그인은 이 테이블이 아니라 admin 서버의 `config.php` 계정을 쓴다. 회원 비밀번호는 fresh-shopapi의 `/root/set-password.sh 이메일`로 설정할 수 있다.
+탈퇴하면 이메일을 `withdrawn-{id}@deleted.invalid`로, 이름을 `탈퇴회원`으로 바꾸고 연락처·생년월일·비밀번호 해시를 지운다. 주문이 참조하므로 행은 남긴다. 관리자 페이지 로그인은 이 테이블이 아니라 admin 서버의 `config.php` 계정을 쓴다.
 
 ### 4.3 `products` — 상품
 
@@ -103,7 +117,7 @@ erDiagram
 | `price` | `int` | 불가 | `0` | 판매가(원) |
 | `original_price` | `int` | 허용 | — | 할인 전 가격(원). `price`보다 클 때만 할인으로 표시 |
 | `stock` | `int` | 불가 | `0` | 재고 수량. 주문 시 차감, 취소 시 복원 |
-| `image_path` | `varchar(255)` | 허용 | — | 이미지 경로. 현재 실제 파일이 없어 화면은 분류 아이콘을 쓴다 |
+| `image_path` | `varchar(255)` | 허용 | — | 이미지 경로. 쓰지 않음(사진은 `product_images`) |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 등록 시각 |
 
 인덱스: `fk_products_category`(category_id), `fk_products_seller`(seller_id)
@@ -120,7 +134,7 @@ erDiagram
 | `receiver_phone` | `varchar(30)` | 허용 | — | 받는 사람 연락처 |
 | `receiver_address` | `varchar(255)` | 허용 | — | 배송 주소 |
 | `status` | `enum('pending', 'paid', 'shipped', 'done', 'cancelled')` | 불가 | `pending` | 주문 상태(3장 참고) |
-| `payment_method` | `varchar(20)` | 불가 | `mock` | 결제 수단. 현재 `mock`(모의결제)만 사용 |
+| `payment_method` | `varchar(20)` | 불가 | `mock` | 결제 방식. `mock` 모의결제, `toss` 토스페이먼츠, `free` 전액 할인 |
 | `total_amount` | `int` | 불가 | `0` | 최종 결제 금액(원) |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 주문 시각 |
 | `items_amount` | `int` | 허용 | — | 상품 금액 합계. Phase 2 이전 주문은 NULL |
@@ -129,6 +143,10 @@ erDiagram
 | `points_used` | `int` | 불가 | `0` | 사용한 적립금 |
 | `points_earned` | `int` | 불가 | `0` | 구매확정으로 적립된 금액 |
 | `member_coupon_id` | `int` | 허용 | — | 사용한 `member_coupons.id`. FK 제약 없음 |
+| `receiver_postcode` | `varchar(5)` | 허용 | — | 우편번호 5자리. 2026-12-23 이전 주문은 NULL |
+| `receiver_address2` | `varchar(100)` | 허용 | — | 상세주소 |
+| `delivery_note` | `varchar(100)` | 허용 | — | 배송 요청사항 |
+| `agreed_at` | `datetime` | 허용 | — | 주문 내용 확인·결제 동의 시각 |
 
 인덱스: `fk_orders_member`(member_id)
 
@@ -246,10 +264,127 @@ erDiagram
 | `receiver_address` | `varchar(255)` | 불가 | — | 주소 |
 | `is_default` | `tinyint` | 불가 | `0` | 1이면 기본 배송지 |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 등록 시각 |
+| `receiver_postcode` | `varchar(5)` | 허용 | — | 우편번호 5자리. 이전 배송지는 NULL |
+| `receiver_address2` | `varchar(100)` | 허용 | — | 상세주소 |
 
 인덱스: `ix_addr_member`(member_id)
 
 회원당 최대 10개, 기본 배송지 하나. 둘 다 API에서 관리한다.
+
+### 4.13 `policies` — 약관·방침
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `code` **PK** | `varchar(20)` | 불가 | — | 약관 코드: `terms`, `privacy_consent`, `age14`, `marketing`, `privacy` |
+| `version` **PK** | `varchar(20)` | 불가 | — | 버전(시행일) |
+| `title` | `varchar(100)` | 불가 | — | 제목 |
+| `kind` | `enum('required', 'optional', 'notice')` | 불가 | — | `required` 필수 동의, `optional` 선택 동의, `notice` 고지만 |
+| `content` | `mediumtext` | 불가 | — | 본문 |
+| `effective_at` | `datetime` | 불가 | — | 시행 시각 |
+
+시행 시각이 지난 가장 최근 버전을 쓴다. 약관을 바꿀 때는 기존 행을 고치지 않고 새 버전을 추가한다. 필수 약관의 새 버전이 시행되면 회원은 다음 접속 때 다시 동의해야 한다.
+
+### 4.14 `member_agreements` — 약관 동의 이력
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `member_id` FK | `int` | 불가 | — | 회원 → `members.id` |
+| `code` FK | `varchar(20)` | 불가 | — | 약관 코드 → `policies.code` |
+| `version` FK | `varchar(20)` | 불가 | — | 동의한 버전 → `policies.version` |
+| `agreed` | `tinyint` | 불가 | — | 1 동의, 0 거부·철회 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 처리 시각 |
+
+인덱스: `fk_ma_policy`(code, version), `ix_ma_member`(member_id, code, id)
+
+추가만 하고 고치지 않는다. 회원별·코드별 마지막 행이 현재 상태다. `policies`와 FK 제약은 없다.
+
+### 4.15 `product_details` — 상품 상세정보
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `product_id` **PK** FK | `int` | 불가 | — | 상품 → `products.id` |
+| `origin` | `varchar(100)` | 허용 | — | 원산지 |
+| `volume` | `varchar(100)` | 허용 | — | 용량·수량 |
+| `producer` | `varchar(100)` | 허용 | — | 생산자·수입자 |
+| `storage_method` | `varchar(200)` | 허용 | — | 보관방법 |
+| `shelf_life` | `varchar(200)` | 허용 | — | 소비기한·품질유지기한 |
+| `allergy` | `varchar(200)` | 허용 | — | 알레르기 유발물질 |
+| `detail` | `text` | 허용 | — | 상세 설명(줄바꿈 있는 일반 글) |
+
+NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한다.
+
+### 4.16 `product_images` — 상품 사진
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 사진 번호. `/api/images/{id}` |
+| `product_id` FK | `int` | 불가 | — | 상품 → `products.id` |
+| `sort` | `int` | 불가 | `0` | 순서. 가장 작은 값이 대표 사진 |
+| `data` | `mediumblob` | 불가 | — | JPEG(긴 변 1200px 이하로 다시 만든 것) |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 등록 시각 |
+
+인덱스: `ix_pi_product`(product_id, sort, id)
+
+상품당 최대 8장. 목록을 조회할 때 `data`를 함께 읽지 않는다.
+
+### 4.17 `product_questions` — 상품 문의
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `product_id` FK | `int` | 불가 | — | 상품 → `products.id` |
+| `member_id` FK | `int` | 불가 | — | 작성 회원 → `members.id` |
+| `content` | `varchar(1000)` | 불가 | — | 문의 내용 |
+| `secret` | `tinyint` | 불가 | `0` | 1이면 비밀글. 작성자와 판매자에게만 내용을 보낸다 |
+| `answer` | `varchar(1000)` | 허용 | — | 판매자 답변 |
+| `answered_at` | `datetime` | 허용 | — | 답변 시각 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 작성 시각 |
+
+인덱스: `fk_pq_member`(member_id), `ix_pq_product`(product_id, id)
+
+답변이 달리면 작성자가 지울 수 없다.
+
+### 4.18 `payments` — 결제 시도
+
+결제를 시도할 때마다 한 행이 생기며, 주문의 현재 결제는 `id`가 가장 큰 행이다.
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `order_id` FK | `int` | 불가 | — | 주문 → `orders.id` |
+| `pg_order_id` | `varchar(64)` | 불가 | — | 결제사에 보내는 주문번호. 승인 멱등키로도 쓴다. 중복 불가 |
+| `payment_key` | `varchar(200)` | 허용 | — | 결제사 결제키. 중복 불가. 화면과 이력에 표시하지 않는다 |
+| `status` | `enum` | 불가 | `ready` | 아래 표 |
+| `amount` | `int` | 불가 | — | 결제 금액 |
+| `method` | `varchar(50)` | 허용 | — | 토스페이, 네이버페이 등 |
+| `from_cart` | `tinyint` | 불가 | `0` | 1이면 승인 후 장바구니에서 뺀다 |
+| `cancel_try` | `int` | 불가 | `0` | 취소 요청 번호. 취소 멱등키에 쓴다 |
+| `fail_code`, `fail_message` | `varchar(100)`, `varchar(300)` | 허용 | — | 승인 또는 취소가 거절된 이유 |
+| `created_at`, `updated_at` | `datetime` | 불가 | 현재 시각 | 시도 시각, 마지막 처리 시각 |
+| `confirming_at`, `approved_at`, `canceled_at` | `datetime` | 허용 | — | 승인 요청·승인·취소 시각 |
+
+| `status` | 뜻 |
+|---|---|
+| `ready` | 결제창을 연 상태. 승인을 요청한 적 없음 |
+| `confirming` / `unknown` | 승인 요청 중 / 결과를 몰라 조회로 확인 중 |
+| `done` / `failed` | 승인됨 / 거절됨 |
+| `canceling` / `canceled` | 취소 요청 중 / 취소됨 |
+| `expired` | 승인 없이 끝남 |
+
+인덱스: `uq_pay_pg_order`, `uq_pay_key`, `ix_pay_order`(order_id, id), `ix_pay_status`(status, updated_at)
+
+### 4.19 `payment_events` — 결제 처리 이력
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `payment_id` FK | `int` | 불가 | — | 결제 → `payments.id` |
+| `type` | `varchar(20)` | 불가 | — | `confirm`, `cancel`, `retry`, `expire` |
+| `result` | `varchar(200)` | 불가 | — | 요청자 또는 결과 코드. 카드 정보와 결제키는 남기지 않는다 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 시각 |
+
+인덱스: `ix_pe_payment`(payment_id, id)
 
 ## 5. 트랜잭션과 잠금
 
@@ -257,9 +392,13 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 
 1. `members` (해당 회원)
 2. `orders` (해당 주문)
-3. `products` (id 오름차순)
+3. `payments` (해당 주문의 최근 결제)
+4. `products` (id 오름차순)
 
-장바구니와 로그인·회원정보 API는 문장마다 자동 커밋된다.
+- 결제사를 부르기 전에 상태를 커밋해 잠금을 풀고, 응답은 새 트랜잭션에서 반영한다.
+
+- 회원 행 잠금은 **트랜잭션의 첫 조회**여야 한다. 잠금 없는 조회를 먼저 하면 그 시점의 스냅샷이 고정돼, 잠근 뒤에도 재고·적립금·쿠폰의 옛 값을 읽는다. API에서는 `Ctx.member()`가 이 순서를 지킨다.
+- 장바구니 API만 문장마다 자동 커밋된다.
 
 ## 6. 설치와 변경 이력
 
@@ -268,9 +407,13 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 1. `app/db/schema.sql`
 2. `app/db/seed.sql`
 3. `app/db/migrations/2026-12-22-phase2.sql`
+4. `app/db/migrations/2026-12-22-phase3.sql`
+5. `app/db/migrations/2026-12-23-payments.sql`
 
 | 날짜 | 파일 | 내용 |
 |---|---|---|
 | 2026-12-20 | `schema.sql` | 기본 테이블 6개 |
 | 2026-12-21 | `migrations/2026-12-21-orders-shipping.sql` | 주문 배송 정보와 결제 수단 |
 | 2026-12-22 | `migrations/2026-12-22-phase2.sql` | 할인가, 주문 금액 내역, 테이블 6개 추가 |
+| 2026-12-23 | `migrations/2026-12-22-phase3.sql` | 생년월일·탈퇴, 우편번호·상세주소·배송 요청·주문 동의, 테이블 5개 추가 |
+| 2026-12-23 | `migrations/2026-12-23-payments.sql` | 결제 시도와 처리 이력 테이블 2개 추가 |

@@ -1,5 +1,7 @@
 # 신선마켓 쇼핑몰 1차(API 슬라이스) 구현 계획
 
+> 상태: **완료** (2026-12-20, `부록.md` Part 6). 아래 체크박스는 작업 중 표시하지 않았다.
+
 > **For agentic workers:** 네이티브 실행(이 세션에서 직접). 단계는 체크박스로 추적.
 
 **Goal:** 외부 요청이 `proxy → WAF → shopapi(Tomcat/Java) → fresh_db`까지 흐르는 동작하는 상품/주문 REST API 한 줄기를 세운다.

@@ -1,6 +1,6 @@
 # 신선마켓 API 규격서
 
-> 버전 1.1 · 2026-12-22 · 배포된 소스와 격리 환경의 실제 응답을 기준으로 작성
+> 버전 1.4 · 2026-12-23 · 운영에는 결제 키가 아직 없어 모의결제로 동작한다 · 소스와 격리 환경의 실제 응답을 기준으로 작성
 > 함께 볼 문서: [DB 규격서](DB%20규격서.md)
 
 ## 1. 개요
@@ -21,7 +21,8 @@
 
 - `Content-Type: application/json`으로 JSON 객체를 보낸다.
 - 한글 등 ASCII가 아닌 문자는 `\uXXXX`로 바꿔 보낸다. WAF의 JSON 처리 문제를 피하기 위한 규칙이며 현재 화면도 이렇게 보낸다.
-- 본문 크기는 WAF에서 128KB까지, 6~12장 API에서는 100,000자까지 허용한다.
+- 본문은 100,000자까지 허용한다(장바구니 API 제외). 사진 업로드만 `multipart/form-data`를 쓰며 proxy에서 1MB까지 허용한다.
+- WAF가 본문을 검사하므로 `select` 같은 SQL 단어가 든 글은 403(HTML)으로 막힐 수 있다. 비밀번호 항목(`password`, `current`, `next`)만 가입·로그인·비밀번호 변경·탈퇴 API에서 검사하지 않는다.
 
 ### 1.3 응답 규칙
 
@@ -48,7 +49,7 @@
 | 403 | 권한 없음(API, JSON) 또는 WAF 차단(HTML) |
 | 404 | 대상이 없음. 다른 회원의 주문·배송지·후기도 404 |
 | 409 | 현재 상태와 충돌(재고 부족, 중복, 금액 변경, 처리할 수 없는 주문 상태) |
-| 413 | 본문이 너무 큼 |
+| 413 | 본문 또는 사진이 너무 큼 |
 | 500 | 서버 오류 |
 
 없는 주소는 Tomcat의 HTML 404를 돌려주므로, 응답을 해석하기 전에 `Content-Type`을 확인한다.
@@ -58,15 +59,25 @@
 | 메서드 | 경로 | 기능 | 인증 |
 |---|---|---|---|
 | GET | `/api/health` | 상태 확인 | — |
+| GET | `/api/policies` | 약관·방침 목록 | — |
+| GET | `/api/policies/{code}` | 약관·방침 하나 | — |
+| POST | `/api/auth/check-email` | 이메일 사용 가능 확인 | — |
 | POST | `/api/auth/register` | 회원가입 | — |
 | POST | `/api/auth/login` | 로그인 | — |
 | POST | `/api/auth/logout` | 로그아웃 | — |
 | GET | `/api/auth/me` | 내 정보 | 필요 |
-| POST | `/api/auth/profile` | 이름·연락처 변경 | 필요 |
+| POST | `/api/auth/profile` | 회원정보 변경 | 필요 |
 | POST | `/api/auth/password` | 비밀번호 변경 | 필요 |
+| POST | `/api/auth/agreements` | 약관 동의·철회 | 필요 |
+| POST | `/api/auth/withdraw` | 회원 탈퇴 | 필요 |
 | GET | `/api/categories` | 분류 목록 | — |
 | GET | `/api/products` | 상품 목록·검색 | — |
 | GET | `/api/products/{id}` | 상품 상세 | — |
+| GET | `/api/images/{id}` | 상품 사진 | — |
+| GET | `/api/questions?productId=` | 상품 문의 | — |
+| GET | `/api/questions/mine` | 내 문의 | 필요 |
+| POST | `/api/questions` | 문의 작성 | 필요 |
+| POST | `/api/questions/{id}/delete` | 문의 삭제 | 필요 |
 | GET | `/api/cart` | 장바구니 조회 | 필요 |
 | POST | `/api/cart` | 장바구니 담기 | 필요 |
 | POST | `/api/cart/{productId}` | 수량 변경·삭제 | 필요 |
@@ -74,6 +85,8 @@
 | POST | `/api/orders` | 주문 생성 | 필요 |
 | GET | `/api/orders` | 내 주문 목록 | 필요 |
 | GET | `/api/orders/{id}` | 내 주문 상세 | 필요 |
+| POST | `/api/orders/{id}/pay` | 결제하지 못한 주문 다시 결제 | 필요 |
+| POST | `/api/payments/confirm` | 결제 승인 | 필요 |
 | POST | `/api/orders/{id}/cancel` | 주문 취소 | 필요 |
 | POST | `/api/orders/{id}/confirm` | 구매확정 | 필요 |
 | GET | `/api/reviews?productId=` | 상품 후기 | — |
@@ -88,11 +101,21 @@
 | GET | `/api/points` | 적립금 잔액·내역 | 필요 |
 | GET | `/api/addresses` | 배송지 목록 | 필요 |
 | POST | `/api/addresses` | 배송지 추가 | 필요 |
+| POST | `/api/addresses/{id}/update` | 배송지 수정 | 필요 |
 | POST | `/api/addresses/{id}/default` | 기본 배송지 지정 | 필요 |
 | POST | `/api/addresses/{id}/delete` | 배송지 삭제 | 필요 |
 | GET | `/api/seller/products` | 내 판매 상품 목록 | 판매자 |
 | POST | `/api/seller/products` | 상품 등록 | 판매자 |
-| POST | `/api/seller/products/{id}` | 가격·재고 수정 | 판매자 |
+| POST | `/api/seller/products/{id}` | 상품 수정 | 판매자 |
+| POST | `/api/seller/products/{id}/images` | 사진 추가 | 판매자 |
+| POST | `/api/seller/products/{id}/images/{imageId}/main` | 대표 사진 지정 | 판매자 |
+| POST | `/api/seller/products/{id}/images/{imageId}/delete` | 사진 삭제 | 판매자 |
+| GET | `/api/seller/summary` | 판매 현황 | 판매자 |
+| GET | `/api/seller/orders` | 내 상품이 든 주문 | 판매자 |
+| POST | `/api/seller/orders/{id}/ship` | 발송 처리 | 판매자 |
+| GET | `/api/seller/reviews` | 내 상품의 후기 | 판매자 |
+| GET | `/api/seller/questions` | 내 상품의 문의 | 판매자 |
+| POST | `/api/seller/questions/{id}/answer` | 문의 답변 | 판매자 |
 
 아래 예시에서 목록은 첫 항목만 싣는다.
 
@@ -109,21 +132,49 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 }
 ```
 
+### GET `/api/policies`, GET `/api/policies/{code}`
+현재 시행 중인 버전만 돌려준다. `kind`: `required`(필수 동의), `optional`(선택 동의), `notice`(고지). 목록은 배열, 코드를 지정하면 객체 하나다. 오류: 404 없는 코드
+
+```jsonc
+// 200
+{
+  "code": "age14",
+  "version": "2026-12-22",
+  "title": "만 14세 이상입니다",
+  "kind": "required",
+  "content": "만 14세 미만 아동은 법정대리인의 동의가 필요하여 가입할 수 없습니다.",
+  "effective_at": "2026-12-22"
+}
+```
+
+### POST `/api/auth/check-email`
+요청: `email`. 오류: 400 형식
+
+```jsonc
+// 200
+{
+  "available": true
+}
+```
+
 ### POST `/api/auth/register`
 
 | 필드 | 타입 | 필수 | 규칙 |
 |---|---|---|---|
 | `email` | string | ✔ | 이메일 형식, 중복 불가 |
-| `password` | string | ✔ | 4자 이상 |
-| `name` | string | ✔ | 공백 불가 |
-| `phone` | string | | |
+| `password` | string | ✔ | 8~64자, 영문과 숫자 포함 |
+| `name` | string | ✔ | 100자 이하 |
+| `phone` | string | ✔ | 국내 번호. `010-1234-5678` 형식으로 저장 |
+| `birthDate` | string | | `YYYY-MM-DD`, 만 14세 이상 |
+| `agreements` | object | ✔ | `{"terms":true,"privacy_consent":true,"age14":true,"marketing":false}`. 필수 약관은 모두 `true` |
+| `receiverPostcode`, `receiverAddress`, `receiverAddress2` | string | | 기본 배송지. 우편번호나 주소를 보내면 둘 다 필요 |
 
-가입과 동시에 로그인된다. 역할은 항상 `customer`다. 오류: 400 입력값, 409 이미 가입된 이메일
+가입과 동시에 로그인되고, 동의 이력과 기본 배송지가 함께 저장된다. 역할은 항상 `customer`다. 오류: 400 입력값, 409 이미 가입된 이메일
 
 ```jsonc
 // 201
 {
-  "id": 3,
+  "id": 67,
   "email": "hong@example.com",
   "name": "홍길동"
 }
@@ -135,7 +186,7 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 ```jsonc
 // 200
 {
-  "id": 3,
+  "id": 67,
   "name": "홍길동"
 }
 ```
@@ -151,30 +202,48 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 ```
 
 ### GET `/api/auth/me`
+`agreed`가 `false`면 필수 약관의 현재 버전에 동의하지 않은 회원이다. 화면은 약관 동의 화면을 먼저 보여 준다. 서버가 다른 API를 막지는 않는다.
 
 ```jsonc
 // 200
 {
-  "id": 3,
+  "id": 67,
   "email": "hong@example.com",
   "name": "홍길동",
   "phone": "010-1234-5678",
-  "role": "customer"
+  "role": "customer",
+  "birth_date": "1990-05-05",
+  "created_at": "2026-12-23 00:15",
+  "agreed": true,
+  "marketing": false
 }
 ```
 
 ### POST `/api/auth/profile`
-요청: `name`(필수, 100자 이하), `phone`(30자 이하, 생략하면 빈 값으로 저장). 오류: 400
+요청: `name`, `phone` 필수, `birthDate` 선택(생략하면 지움). 규칙은 가입과 같다. 응답은 `me`와 같다. 오류: 400
 
 ```jsonc
 // 200
 {
-  "ok": true
+  "id": 67,
+  "email": "hong@example.com",
+  "name": "홍길동",
+  "phone": "010-1234-5678",
+  "role": "customer",
+  "created_at": "2026-12-23 00:15",
+  "agreed": true,
+  "marketing": false
 }
 ```
 
 ### POST `/api/auth/password`
-요청: `current`(현재 비밀번호), `next`(새 비밀번호, 4자 이상). 오류: 400 현재 비밀번호 불일치 또는 길이 부족. 응답은 위와 같다.
+요청: `current`(현재 비밀번호), `next`(새 비밀번호, 가입과 같은 규칙). 응답 `{"ok":true}`. 오류: 400
+
+### POST `/api/auth/agreements`
+요청: `agreements`(바꿀 항목만). 필수 약관은 철회할 수 없고, 처리 후에도 빠진 필수 약관이 있으면 400이다. 응답은 `me`와 같다.
+
+### POST `/api/auth/withdraw`
+요청: `password`. 회원정보를 익명으로 바꾸고 배송지·찜·장바구니를 지운다. 주문 기록은 남긴다. 다른 기기의 로그인도 무효가 된다. 응답 `{"ok":true}`. 오류: 400 비밀번호 불일치, 403 판매자·관리자, 409 진행 중인 주문이 있음
 
 ## 4. 분류·상품
 
@@ -215,7 +284,7 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
     "description": "횟감용 노르웨이 생연어",
     "price": 18900,
     "original_price": 23900,
-    "stock": 30,
+    "stock": 28,
     "image_path": "/img/salmon.jpg",
     "category_id": 4,
     "category_name": "수산",
@@ -223,7 +292,15 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
     "seller_id": 2,
     "rating": 0,
     "review_count": 0,
-    "sales_count": 0
+    "sales_count": 2,
+    "images": [],
+    "details": {
+      "origin": "노르웨이산",
+      "volume": "400g",
+      "storage_method": "냉장 보관(0~5℃)"
+    },
+    "seller_name": "박판매",
+    "question_count": 0
   }
 ]
 ```
@@ -233,10 +310,79 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 | `price`, `original_price` | 판매가, 할인 전 가격(없으면 필드가 빠짐) |
 | `rating`, `review_count` | 평균 별점(소수 첫째 자리), 후기 수. 후기가 없으면 0 |
 | `sales_count` | 취소를 제외한 누적 판매 수량 |
-| `image_path` | 이미지 경로. 현재 실제 파일은 없다 |
+| `image_id` | 대표 사진 번호(없으면 필드가 빠짐). 주소는 `/api/images/{image_id}` |
+| `image_path` | 쓰지 않음 |
 
 ### GET `/api/products/{id}`
-목록 항목과 같은 객체 하나를 돌려준다. 오류: 400 번호 형식, 404 없음
+목록 항목에 `images`(사진 번호, 첫 번째가 대표), `details`, `seller_name`, `question_count`를 더한 객체다. 오류: 400 번호 형식, 404 없음
+
+```jsonc
+// 200
+{
+  "id": 10,
+  "name": "생연어 400g",
+  "description": "횟감용 노르웨이 생연어",
+  "price": 18900,
+  "original_price": 23900,
+  "stock": 28,
+  "image_path": "/img/salmon.jpg",
+  "category_id": 4,
+  "category_name": "수산",
+  "category_slug": "seafood",
+  "seller_id": 2,
+  "rating": 0,
+  "review_count": 0,
+  "sales_count": 2,
+  "images": [],
+  "details": {
+    "origin": "노르웨이산",
+    "volume": "400g",
+    "storage_method": "냉장 보관(0~5℃)"
+  },
+  "seller_name": "박판매",
+  "question_count": 0
+}
+```
+
+### GET `/api/images/{id}`
+`image/jpeg`를 돌려준다. 사진은 바뀌지 않으므로 1년 동안 캐시한다. 오류: 404
+
+### GET `/api/questions?productId={id}`
+최신순 100건이다. 다른 사람의 비밀글은 `content`와 `answer`가 빠지고 `answered`로 답변 여부만 알 수 있다. `mine`이 1이면 내 글이다.
+
+```jsonc
+// 200
+[
+  {
+    "id": 11,
+    "content": "횟감으로 먹어도 되나요?",
+    "secret": 1,
+    "answered": 0,
+    "mine": 1,
+    "author": "홍*동",
+    "created_at": "2026-12-23 00:15"
+  }
+]
+```
+
+### GET `/api/questions/mine`
+
+```jsonc
+// 200
+[
+  {
+    "id": 11,
+    "productId": 10,
+    "name": "생연어 400g",
+    "content": "횟감으로 먹어도 되나요?",
+    "secret": 1,
+    "created_at": "2026-12-23 00:15"
+  }
+]
+```
+
+### POST `/api/questions`, POST `/api/questions/{id}/delete`
+작성: `productId`, `content`(5~1000자), `secret`(선택). 성공하면 201과 `id`. 삭제: `{}`, 본인 글이며 답변 전일 때만. 오류: 400, 404, 409 답변이 등록됨
 
 ## 5. 장바구니
 
@@ -250,7 +396,7 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
     "name": "생연어 400g",
     "price": 18900,
     "original_price": 23900,
-    "stock": 30,
+    "stock": 28,
     "quantity": 2,
     "category_slug": "seafood"
   }
@@ -304,7 +450,8 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
   "pointsUsed": 0,
   "pointBalance": 0,
   "maxPoints": 0,
-  "totalAmount": 34800
+  "totalAmount": 34800,
+  "payMode": "toss" // 결제 키가 없으면 "mock"
 }
 ```
 
@@ -313,25 +460,43 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 오류: 400 상품 없음·수량 오류·쿠폰 조건 미달·적립금 부족, 404 판매하지 않는 상품, 409 재고 부족·이미 사용한 쿠폰
 
 ### 6.3 POST `/api/orders`
-`quote`의 필드에 아래를 더해 보낸다. 모의결제라서 바로 `paid` 상태가 된다.
+`quote`의 필드에 아래를 더해 보낸다. 결과는 결제 방식에 따라 다르다.
+
+| 경우 | `status` | `payment_method` |
+|---|---|---|
+| 결제 키가 등록됨 | `pending`. 응답의 `payment`로 결제창을 연다(6.7) | `toss` |
+| 결제 키가 등록됐고 할인으로 0원 | `paid` | `free` |
+| 결제 키가 없음 | `paid` | `mock` |
 
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
 | `receiverName` | string | ✔ | 100자 이하 |
-| `receiverPhone` | string | ✔ | 30자 이하 |
+| `receiverPhone` | string | ✔ | 국내 번호 |
+| `receiverPostcode` | string | ✔ | 숫자 5자리 |
 | `receiverAddress` | string | ✔ | 255자 이하 |
+| `receiverAddress2` | string | | 상세주소, 100자 이하 |
+| `deliveryNote` | string | | 배송 요청사항, 100자 이하 |
+| `agree` | boolean | ✔ | 주문 내용 확인과 결제 동의. `true`가 아니면 400 |
 | `expectedTotal` | int | | 화면에 표시한 금액. 서버 계산과 다르면 409. 보내는 것을 권장 |
 
-성공하면 201이며 재고 차감, 쿠폰 사용, 적립금 차감이 함께 처리된다. `useCart`로 주문하면 주문한 상품을 장바구니에서 뺀다. `items`로 주문하면 장바구니는 그대로다.
+성공하면 201이며 재고 차감, 쿠폰 사용, 적립금 차감이 함께 처리된다. `useCart`로 주문하면 주문한 상품을 장바구니에서 뺀다(`pending`이면 승인된 뒤에 뺀다). `items`로 주문하면 장바구니는 그대로다.
 
 ```jsonc
 // 201
 {
-  "orderId": 1,
+  "orderId": 48,
   "totalAmount": 34800,
-  "status": "paid"
+  "status": "pending",
+  "payment": { // pending일 때만
+    "clientKey": "test_ck_...",
+    "pgOrderId": "FM0f3c...", // 결제사에 보내는 주문번호. 시도마다 새로 만든다
+    "amount": 34800,
+    "orderName": "생연어 400g"
+  }
 }
 ```
+
+결제 오류: 400 결제 금액이 1~99원, 409 결제하지 않은 주문이 5건 이상
 
 ### 6.4 GET `/api/orders`, GET `/api/orders/{id}`
 목록은 최신순 배열, 상세는 객체 하나다. 상태 값은 [DB 규격서](DB%20규격서.md) 3장을 참고한다. Phase 2 이전 주문에는 `items_amount`가 없다.
@@ -339,10 +504,13 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 ```jsonc
 // 200
 {
-  "id": 1,
+  "id": 48,
   "receiver_name": "홍길동",
   "receiver_phone": "010-1234-5678",
+  "receiver_postcode": "06236",
   "receiver_address": "서울시 강남구 테스트로 1",
+  "receiver_address2": "101호",
+  "delivery_note": "문 앞에 놓아 주세요",
   "status": "paid",
   "payment_method": "mock",
   "total_amount": 34800,
@@ -351,7 +519,7 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
   "coupon_discount": 3000,
   "points_used": 0,
   "points_earned": 0,
-  "created_at": "2026-12-22 23:45",
+  "created_at": "2026-12-23 00:15",
   "items": [
     {
       "productId": 10,
@@ -359,17 +527,25 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
       "quantity": 2,
       "unit_price": 18900
     }
-  ]
+  ],
+  "payment": { // 최근 결제 시도. 모의결제와 0원 주문은 이 항목이 없다
+    "status": "done", // DB 규격서 4.18
+    "method": "토스페이",
+    "approved_at": "2026-12-23 00:16"
+  }
 }
 ```
 
 ### 6.5 POST `/api/orders/{id}/cancel`
-`pending`·`paid` 주문만 취소한다. 재고, 쿠폰, 사용한 적립금을 복원한다. 본문은 `{}`. 오류: 404, 409 취소할 수 없는 상태
+`pending`·`paid` 주문만 취소한다. 결제한 주문은 결제사 환불이 끝난 뒤에만 `cancelled`로 바꾼다. 재고, 쿠폰, 사용한 적립금을 복원한다. 본문은 `{}`.
+
+- 202 `{"id":49,"status":"canceling"}`: 결제사 응답을 받지 못함. 서버가 1분마다 확인해 끝낸다.
+- 오류: 404, 409 취소할 수 없는 상태·결제 처리 중·결제사가 거절, 503 결제 연동이 꺼져 환불할 수 없음
 
 ```jsonc
 // 200
 {
-  "id": 2,
+  "id": 49,
   "status": "cancelled"
 }
 ```
@@ -380,11 +556,32 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 ```jsonc
 // 200
 {
-  "id": 1,
+  "id": 48,
   "status": "done",
   "pointsEarned": 348
 }
 ```
+
+### 6.7 결제
+
+1. `POST /api/orders`의 `payment`로 토스페이먼츠 결제창을 연다. 구매자 이름과 연락처는 보내지 않는다.
+2. 결제창은 `https://shop.fresh.com/?paymentKey=…&orderId=…&amount=…`로 돌아온다.
+3. 화면이 그 값으로 승인 API를 부른다. 인증 후 10분이 지나면 승인되지 않는다.
+
+**POST `/api/payments/confirm`** — `{"paymentKey":"…","orderId":"FM0f3c…","amount":34800}`. 같은 값으로 다시 불러도 한 번만 승인하고 같은 결과를 준다.
+
+| 응답 | 뜻 |
+|---|---|
+| 200 `{"orderId":48,"status":"paid"}` | 승인됨 |
+| 202 `{"orderId":48,"status":"checking"}` | 결과 확인 중. 다시 결제하지 말고 같은 요청으로 다시 묻는다 |
+| 402 `{"orderId":48,"status":"failed","error":"…"}` | 결제사가 거절. 주문은 `pending`이라 다시 결제할 수 있다 |
+| 400 / 404 / 409 | 금액 불일치 / 내 주문이 아님 / 이미 끝났거나 시간이 지난 결제 |
+
+**POST `/api/orders/{id}/pay`** — 본문 `{}`. 새 결제 시도를 만들고 `{"orderId":48,"status":"pending","payment":{…}}`를 준다. 이전 시도는 쓸 수 없게 된다. 오류: 404, 409 결제를 기다리는 주문이 아님·결과 확인 중·주문 후 2시간 지남, 503 결제 연동이 꺼짐
+
+마지막 결제 시도에서 45분이 지난 미결제 주문은 자동으로 취소된다.
+
+**POST `/api/internal/orders/{id}/cancel`** — 관리자 서버(`172.16.120.14`) 전용. 배송 중인 주문도 취소한다. 다른 주소에서 부르면 403이고 WAF에서도 막는다. 응답은 6.5와 같다.
 
 ## 7. 후기
 
@@ -395,11 +592,11 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 // 200
 [
   {
-    "id": 1,
+    "id": 6,
     "rating": 5,
     "content": "신선하고 맛있어요",
     "author": "홍*동",
-    "created_at": "2026-12-22 23:45"
+    "created_at": "2026-12-23 00:15"
   }
 ]
 ```
@@ -414,10 +611,10 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
     "productId": 10,
     "name": "생연어 400g",
     "category_slug": "seafood",
-    "reviewId": 1,
+    "reviewId": 6,
     "rating": 5,
     "content": "신선하고 맛있어요",
-    "created_at": "2026-12-22 23:45"
+    "created_at": "2026-12-23 00:15"
   }
 ]
 ```
@@ -428,7 +625,7 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 ```jsonc
 // 201
 {
-  "id": 1
+  "id": 6
 }
 ```
 
@@ -468,7 +665,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 // 200
 [
   {
-    "id": 1,
+    "id": 10,
     "code": "WELCOME3000",
     "name": "첫 구매 3,000원 할인",
     "type": "fixed",
@@ -487,7 +684,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 ```jsonc
 // 201
 {
-  "id": 1
+  "id": 10
 }
 ```
 
@@ -502,11 +699,11 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
   "balance": 348,
   "history": [
     {
-      "id": 1,
-      "order_id": 1,
+      "id": 13,
+      "order_id": 48,
       "amount": 348,
       "reason": "구매확정 적립",
-      "created_at": "2026-12-22 23:45"
+      "created_at": "2026-12-23 00:15"
     }
   ]
 }
@@ -514,17 +711,19 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 
 ## 11. 배송지
 
-네 API 모두 처리 후의 배송지 목록(기본 배송지가 먼저)을 돌려준다.
+다섯 API 모두 처리 후의 배송지 목록(기본 배송지가 먼저)을 돌려준다.
 
 ```jsonc
 // 201
 [
   {
-    "id": 1,
+    "id": 23,
     "label": "집",
     "receiver_name": "홍길동",
     "receiver_phone": "010-1234-5678",
+    "receiver_postcode": "06236",
     "receiver_address": "서울시 강남구 테스트로 1",
+    "receiver_address2": "101호",
     "is_default": 1
   }
 ]
@@ -533,11 +732,12 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | API | 요청 | 동작 | 오류 |
 |---|---|---|---|
 | GET `/api/addresses` | — | 조회 | 401 |
-| POST `/api/addresses` | `label`(50자), `receiverName`(100자), `receiverPhone`(30자), `receiverAddress`(255자) 필수, `isDefault` 선택 | 추가(201). 첫 배송지는 자동으로 기본이 된다 | 400, 409 10개 초과 |
+| POST `/api/addresses` | `label`(50자), `receiverName`(100자), `receiverPhone`, `receiverPostcode`(숫자 5자리), `receiverAddress`(255자) 필수, `receiverAddress2`(100자), `isDefault` 선택 | 추가(201). 첫 배송지는 자동으로 기본이 된다 | 400, 409 10개 초과 |
+| POST `/api/addresses/{id}/update` | 추가와 같음(`isDefault` 제외) | 수정 | 400, 404 |
 | POST `/api/addresses/{id}/default` | `{}` | 기본 배송지로 지정 | 404 |
 | POST `/api/addresses/{id}/delete` | `{}` | 삭제. 기본 배송지를 지우면 가장 최근 배송지가 기본이 된다 | 404 |
 
-## 12. 판매자 상품
+## 12. 판매자
 
 판매자센터 화면(`https://seller.fresh.com`)이 사용한다. `/api/auth/login`으로 로그인한 판매자만 쓸 수 있으며 **자기 상품만** 조회하고 수정한다. 판매자 번호는 로그인 세션에서 가져오므로 요청에 `sellerId`를 보내도 무시한다. 공통 오류: 401 로그인 필요, 403 판매자가 아님
 
@@ -547,24 +747,40 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 // 200
 [
   {
-    "id": 1,
-    "name": "유기농 상추 300g",
-    "description": "아삭한 국내산 유기농 상추",
-    "price": 3500,
-    "stock": 120,
+    "id": 20,
+    "name": "시금치 200g",
+    "description": "국산",
+    "price": 2300,
+    "original_price": 3000,
+    "stock": 40,
     "category_id": 1,
-    "category_name": "채소"
+    "category_name": "채소",
+    "category_slug": "vegetable",
+    "sales_count": 3,
+    "origin": "국내산",
+    "volume": "200g",
+    "images": [
+      21
+    ]
   }
 ]
 ```
 
 ### POST `/api/seller/products`
-요청: `categoryId`, `name`(200자 이하), `price`(0 이상), `stock`(0 이상) 필수, `description`(5000자 이하) 선택. 성공하면 201. 오류: 400 입력값, 없는 분류
+요청: `categoryId`, `name`(200자 이하), `price`(0 이상), `stock`(0 이상)과 상품정보 고시 6개 필수. 성공하면 201. 오류: 400 입력값, 없는 분류
+
+| 항목 | 필수 | 설명 |
+|---|---|---|
+| `volume`, `origin`, `producer` | 필수 | 용량·원산지·생산자, 각 100자 |
+| `storageMethod`, `shelfLife`, `allergy` | 필수 | 보관방법·소비기한·알레르기, 각 200자. 없으면 "해당 없음"으로 적는다 |
+| `description` | 선택 | 한 줄 소개, 5000자 |
+| `originalPrice` | 선택 | 할인 전 가격. 판매가보다 높아야 한다. 0이면 할인 해제 |
+| `detail` | 선택 | 상세 설명, 5000자 |
 
 ```jsonc
 // 201
 {
-  "id": 11,
+  "id": 20,
   "name": "시금치 200g",
   "price": 2500,
   "stock": 40
@@ -572,37 +788,123 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 ```
 
 ### POST `/api/seller/products/{id}`
-요청: `price`, `stock` 중 하나 이상(0 이상). 하나라도 잘못되면 아무것도 바꾸지 않는다. 오류: 400, 404 없는 상품 또는 다른 판매자의 상품
+요청: 등록의 필드 중 바꿀 것만(`categoryId` 포함). 상세정보에 빈 값을 보내면 지운다. 하나라도 잘못되면 아무것도 바꾸지 않는다. 오류: 400, 404 없는 상품 또는 다른 판매자의 상품
 
 ```jsonc
 // 200
 {
-  "id": 11,
+  "id": 20,
   "updated": true
 }
 ```
+
+### POST `/api/seller/products/{id}/images`
+`multipart/form-data`의 `file` 하나. JPG·PNG, 5MB·2,500만 화소까지(proxy 한도는 1MB라 화면에서 줄여 보낸다). 서버가 긴 변 1200px 이하 JPEG로 다시 만들어 저장하므로 위치 정보 같은 부가 정보는 남지 않는다. 오류: 400 사진이 아님, 404, 409 8장 초과, 413
+
+```jsonc
+// 201
+{
+  "images": [
+    21
+  ]
+}
+```
+
+`.../images/{imageId}/main`과 `.../images/{imageId}/delete`는 본문 `{}`이며 응답은 위와 같다(200).
+
+### GET `/api/seller/summary`
+최근 30일(한국 날짜, 오늘 포함) 판매와 처리할 일. 금액은 내 상품의 단가 × 수량 합계로 배송비와 쿠폰 할인을 반영하지 않으며, 취소·결제 대기 주문은 제외한다.
+
+```jsonc
+// 200
+{
+  "amount": 4800,
+  "orders": 3,
+  "quantity": 4,
+  "daily": [ { "date": "2026-12-23", "amount": 4800, "orders": 3 } ], // 판매가 있는 날만
+  "today": "2026-12-23",
+  "toShip": 2,    // 발송 대기 주문
+  "shipping": 0,  // 배송중 주문
+  "waiting": 0    // 답변 대기 문의
+}
+```
+
+### GET `/api/seller/orders`
+내 상품이 든 최근 주문 200건. 결제하지 않은(`pending`) 주문은 나오지 않는다. 다른 판매자의 품목은 빼고 보낸다. 받는 분 정보(`receiver_*`, `delivery_note`)는 `paid`·`shipped` 주문에만 들어 있다.
+
+```jsonc
+// 200
+[
+  {
+    "id": 31,
+    "status": "paid",
+    "created_at": "2026-12-23 00:15",
+    "receiver_name": "홍길동",
+    "receiver_phone": "010-1234-5678",
+    "receiver_postcode": "04524",
+    "receiver_address": "서울시 중구 예시로 1",
+    "shared": 0, // 1이면 다른 판매자의 상품이 함께 있다
+    "items": [ { "productId": 20, "name": "시금치 200g", "quantity": 2, "unit_price": 2300 } ]
+  }
+]
+```
+
+### POST `/api/seller/orders/{id}/ship`
+본문 `{}`. `paid` 주문을 `shipped`로 바꾼다. 응답 `{"id":31,"status":"shipped"}`. 오류: 404 내 상품이 없는 주문, 409 다른 판매자의 상품이 함께 있음(관리자가 처리) 또는 발송 대기 상태가 아님·결제 취소 처리 중
+
+### GET `/api/seller/reviews`
+내 상품의 최근 후기 200건. 필드는 `id`, `productId`, `name`, `rating`, `content`, `author`(가운데를 가린 이름), `created_at`
+
+### GET `/api/seller/questions`
+답변하지 않은 문의가 먼저 나온다. 200건까지.
+
+```jsonc
+// 200
+[
+  {
+    "id": 12,
+    "productId": 20,
+    "name": "시금치 200g",
+    "content": "언제 수확했나요?",
+    "secret": 0,
+    "author": "홍*동",
+    "created_at": "2026-12-23 00:15"
+  }
+]
+```
+
+### POST `/api/seller/questions/{id}/answer`
+요청: `answer`(1~1000자). 다시 보내면 답변을 고친다. 응답 `{"ok":true}`. 오류: 400, 404
 
 ## 13. 알려진 제한
 
 | 구분 | 내용 |
 |---|---|
-| 보안 | 회원·분류·장바구니 API와 상태 확인은 500 응답에 내부 오류 문구를 그대로 담는다(회원정보·비밀번호 변경 제외) |
-| 보안 | 로그인 시 세션 번호를 새로 발급하지 않고, 로그인 실패 횟수를 제한하지 않는다 |
-| 동작 | 가입·로그인·회원정보 변경 API에 빈 본문을 보내면 내용 없는 200을 돌려준다. 처리는 되지 않는다 |
-| 기능 | 결제는 모의결제이며, 상품·주문 목록에 페이지 나누기가 없다 |
+| 보안 | 분류·장바구니 API와 상태 확인은 500 응답에 내부 오류 문구를 그대로 담는다 |
+| 보안 | 로그인 실패 횟수를 제한하지 않는다. 이메일·휴대폰의 본인 확인도 하지 않는다 |
+| 보안 | WAF 오탐: SQL 단어가 든 문의·후기·상품 설명이 403으로 막힐 수 있다 |
+| 기능 | 결제는 테스트 결제(또는 모의결제)만 지원한다. 부분 취소와 웹훅 수신은 없다 |
+| 기능 | 상품·주문 목록에 페이지 나누기가 없다 |
 
 ## 부록. 관리자 화면 요청
 
-관리자 화면은 JSON API가 아니라 PHP 페이지(`https://admin.fresh.com/admin/`)이며 HTML을 돌려준다. 관리자 계정으로 로그인한 세션이 필요하고, 아래 POST는 폼 형식으로 `_csrf` 토큰을 함께 보낸다.
+관리자 화면은 JSON API가 아니라 PHP 페이지(`https://admin.fresh.com/`)이며 HTML을 돌려준다. 관리자 계정으로 로그인한 세션이 필요하고, 아래 POST는 폼 형식으로 `_csrf` 토큰을 함께 보낸다. 처리한 뒤 303으로 목록이나 상세 화면에 돌아가 결과를 보여 준다. 예전 주소 `/admin/`도 열린다.
 
 | 페이지 | `action` | 필드 | 동작 |
 |---|---|---|---|
-| `index.php` | — | — | 현황, 재고 30개 미만 상품, 최근 주문 5건 |
-| `members.php` | — | — | 회원 목록 |
-| `products.php` | `add` | `category_id`, `seller_id`, `name`, `description`, `price`, `stock` | 상품 등록 |
-| `products.php` | `update` | `id`, `price`, `stock` | 가격·재고 수정 |
-| `products.php` | `delete` | `id` | 상품 삭제. 주문·장바구니에 있으면 실패 |
-| `orders.php` | `status` | `id`, `status` | 주문 상태 변경. 취소 시 복원, 완료 시 적립 |
+| `index.php?days=7·30·90` | — | — | 처리할 일, 매출·주문·평균 금액·신규 회원과 직전 기간 비교, 일별 매출, 많이 팔린 상품, 최근 주문, 재고 부족 |
+| (모든 페이지) | — | `logout` | 로그아웃 |
+| `orders.php?status·q·from·to·page` | `ship` | `ids[]` | 주문 검색. 선택한 주문 일괄 발송 |
+| `order.php?id` | `paid`(발송 취소)·`shipped`·`done`·`cancelled` | — | 주문·결제 상세와 상태 변경. 결제 대기를 직접 결제완료로 바꿀 수 없다. 취소는 API 서버가 환불까지 처리한다. 취소 시 재고·쿠폰·적립금 복원, 구매확정 시 적립 |
+| `products.php?q·cat·state·page` | `quick` | `id`, `price`, `stock` | 상품 검색, 가격·재고 수정 |
+| `product.php[?id]` | `save` | `category_id`, `seller_id`, `name`, `description`, `price`, `original_price`, `stock`, 상품정보 고시 6개, `detail` | 상품 등록·수정 |
+| `product.php?id` | `delete`, `photo_delete` | `image`(사진) | 상품 삭제(주문 내역이 있으면 거절), 사진 삭제 |
+| `members.php?q·role·page` | — | — | 회원 검색 |
+| `member.php?id` | `seller`·`customer` | — | 회원 상세, 판매자 지정·해제 |
+| `coupons.php` | `add`, `on`, `off` | `code`, `name`, `type`, `value`, `min_amount`, `max_discount`, `starts`, `ends` | 쿠폰 발급·중지·재개 |
+| `feedback.php?tab·wait·page` | `answer`, `review_delete` | `id`, `answer` | 문의 답변, 후기 삭제 |
+
+상태 변경 순서: 결제 대기 → 발송 대기 → 배송중 → 구매확정. 배송중은 발송 전으로 되돌릴 수 있고, 취소는 구매확정 전까지 가능하다.
 
 ## 변경 이력
 
@@ -612,3 +914,6 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | 2026-12-21 | 회원·장바구니·주문 API |
 | 2026-12-22 | 후기·찜·쿠폰·적립금·배송지, 주문 견적·취소·구매확정, 상품 필터·정렬 추가. 규격서 1.0 작성 |
 | 2026-12-22 | 1.1: 판매자 API에 로그인·역할·소유 상품 확인 추가, `sellerId` 요청값 제거 |
+| 2026-12-23 | 1.2: 약관·동의·탈퇴, 우편번호·상세주소, 상품 상세정보·사진·문의, 판매자 상품 편집 추가. 가입·주문·배송지 필수 항목 변경 |
+| 2026-12-23 | 1.3: 판매자 주문·발송·현황·후기 API 추가. 상품 등록 시 상품정보 고시 6개 필수, 수정 시 분류 변경 가능. 관리자 화면 개편 |
+| 2026-12-23 | 1.4: 테스트 결제 승인·재결제·환불, 관리자용 내부 취소 API 추가. 주문 응답에 `payment` 추가 |
