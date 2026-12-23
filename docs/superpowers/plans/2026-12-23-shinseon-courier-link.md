@@ -3,6 +3,8 @@
 > 작성일: 2026-12-23 · 상태: **완료** (운영 배포 2026-12-23. Tailscale 전환은 나중에)
 > 근거: [배송 업무 기능 계획](2026-12-23-quickarrival-delivery.md), [QuickArrival 규격서](../../규격서/QuickArrival%20규격서.md) 4장
 
+> 발송 처리와 주문 상태의 관계(2장의 접수·거절·취소)는 [Phase 6](2026-12-23-shinseon-shipping-flow-phase6.md)에서 바뀌었다. 지금은 QuickArrival이 출발해야 배송중이 된다.
+
 ## 1. 하는 일
 
 판매자나 관리자가 발송 처리하면 QuickArrival에 배송이 접수되고, 배정·출발·완료·실패가 신선마켓 주문에 표시된다.

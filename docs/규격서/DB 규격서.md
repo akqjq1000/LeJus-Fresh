@@ -1,6 +1,6 @@
 # 신선마켓 DB 규격서
 
-> 버전 1.4 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
+> 버전 1.11 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
 > 함께 볼 문서: [API 규격서](API%20규격서.md)
 
 ## 1. 개요
@@ -13,7 +13,7 @@
 | 문자셋 | `utf8mb4`, 테이블 정렬 `utf8mb4_unicode_ci` |
 | 접속 계정 | `fresh_admin` (`fresh_db` 전체 권한). 비밀번호는 문서에 적지 않는다 |
 | 접속하는 서버 | fresh-shopapi(`172.16.120.13`), admin(`172.16.120.14`) |
-| 테이블 | 27개. 트리거·저장 프로시저 없음 |
+| 테이블 | 36개. 트리거 2개(`admin_logs`), 저장 프로시저 없음 |
 
 **공통 규칙**
 - 금액은 모두 원 단위 `int`다.
@@ -43,22 +43,40 @@ erDiagram
   orders ||--o{ point_ledger : order_id
   members ||--o{ addresses : member_id
   members ||--o{ member_agreements : member_id
-  policies ||--o{ member_agreements : code
-  policies ||--o{ member_agreements : version
+  policies ||--o{ member_agreements : "code, version"
   products ||--o{ product_details : product_id
   products ||--o{ product_images : product_id
   members ||--o{ product_questions : member_id
   products ||--o{ product_questions : product_id
   orders ||--o{ return_requests : order_id
+  return_requests ||--o{ return_items : return_id
+  order_items ||--o{ return_items : order_item_id
+  orders ||--o{ refunds : order_id
+  payments ||--o{ refunds : payment_id
+  return_requests ||--o{ refunds : return_id
+  refunds ||--o{ refund_items : refund_id
+  order_items ||--o{ refund_items : order_item_id
   orders ||--o{ shipments : order_id
   shipments ||--o{ shipment_events : shipment_id
+  couriers ||--o{ shipments : courier
   members ||--o{ notices : member_id
+  members ||--o| sellers : member_id
+  members ||--o{ seller_applications : member_id
   members ||--o{ restock_alerts : member_id
   products ||--o{ restock_alerts : product_id
   reviews ||--o{ review_images : review_id
 ```
 
-`orders.member_coupon_id` → `member_coupons.id`는 논리적 참조이며 FK 제약이 없다.
+FK 제약이 없는 논리적 참조:
+
+| 컬럼 | 대상 |
+|---|---|
+| `orders.member_coupon_id` | `member_coupons.id` |
+| `notices.order_id` | `orders.id` |
+| `product_logs.product_id`, `seller_id`, `admin_id` | `products.id`, `members.id`, `admin_users.id` |
+| `seller_applications.admin_id`, `admin_logs.admin_id` | `admin_users.id` |
+
+상품을 지우면 `product_details`, `product_images`, `product_questions`, `restock_alerts`, `reviews`, `wishlist_items`의 행이, 후기를 지우면 `review_images`의 행이 함께 지워진다(`ON DELETE CASCADE`). 나머지 FK는 참조하는 행이 있으면 삭제를 막는다.
 
 ## 3. 주문 상태
 
@@ -67,7 +85,8 @@ erDiagram
 | 값 | 의미 | 다음 상태 |
 |---|---|---|
 | `pending` | 결제 대기 | `paid`(결제사 승인), `cancelled`(구매자·관리자, 45분 지나면 자동) |
-| `paid` | 결제 완료. 모의결제와 0원 주문은 처음부터 이 상태 | `shipped`(관리자·판매자), `cancelled`(구매자·관리자) |
+| `paid` | 결제 완료. 모의결제와 0원 주문은 처음부터 이 상태 | `preparing`(판매자·관리자가 배송 업체를 골라 요청), `cancelled`(구매자·관리자) |
+| `preparing` | 배송 준비중. 배송 업체에 요청했고 아직 출발하지 않음 | `shipped`(**배송 업체가 출발**), `paid`(판매자·관리자의 요청 취소, 업체의 거절·취소), `cancelled`(관리자) |
 | `shipped` | 배송 중 | `done`(구매자 구매확정·관리자), `paid`(관리자, 발송 취소), `cancelled`(관리자), `returned`(반품 환불) |
 | `done` | 구매확정 | `returned`(반품 환불) |
 | `cancelled` | 취소 | 없음 |
@@ -77,9 +96,10 @@ erDiagram
 
 - 결제가 `confirming`·`unknown`·`canceling`인 동안에는 주문 상태를 바꾸지 않는다.
 - 취소: 승인된 결제는 환불이 끝난 뒤 취소한다. 재고, 쿠폰(`used_at`), 사용한 적립금을 복원한다.
-- 구매확정: `(total_amount - shipping_fee)`의 1%(원 미만 버림)를 적립한다.
-- 반품: 환불이 끝난 뒤 `returned`로 바꾼다. 쿠폰과 사용한 적립금을 복원하고 구매확정으로 준 적립금은 잔액 안에서 회수한다. 재고는 늘리지 않는다. 반품이 진행 중이면 다른 상태로 바꾸지 않는다.
-- 배송 중인 주문의 취소와 발송 취소: QuickArrival의 배송을 먼저 취소한다. 이미 출발했거나 확인하지 못하면 주문도 바꾸지 않는다.
+- 일부 환불: 고른 수량의 `refunded_qty`를 늘리고 주문 상태는 그대로 둔다. 취소면 그 수량의 재고를 복원한다. 남은 상품이 없어지면 `cancelled`나 `returned`로 바꾸고 배송비와 쿠폰을 돌려준다.
+- 구매확정: 환불하지 않은 상품의 결제 금액(쿠폰과 적립금 몫을 뺀 값)의 1%(원 미만 버림)를 적립한다.
+- 반품: 신청한 상품만 환불한다. 남은 상품이 없을 때 `returned`로 바꾸고 쿠폰을 복원한다. 사용한 적립금은 환불한 만큼 복원하고 구매확정으로 준 적립금은 줄어든 만큼 잔액 안에서 회수한다. 재고는 늘리지 않는다. 반품이 진행 중이면 다른 상태로 바꾸지 않는다.
+- 배송 준비중·배송중인 주문의 취소와 요청 취소: QuickArrival의 배송을 먼저 취소한다. 이미 출발했거나 확인하지 못하면 주문도 바꾸지 않는다.
 
 ## 4. 테이블
 
@@ -106,7 +126,7 @@ erDiagram
 | `name` | `varchar(100)` | 불가 | — | 이름 |
 | `phone` | `varchar(30)` | 허용 | — | 연락처 |
 | `address` | `varchar(255)` | 허용 | — | 주소. 현재 API에서 쓰지 않음(배송지는 `addresses`) |
-| `role` | `enum('customer', 'seller', 'admin')` | 불가 | `customer` | 역할. API 가입은 항상 `customer` |
+| `role` | `enum('customer','seller','admin')` | 불가 | `customer` | 역할. API 가입은 항상 `customer` |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 가입 시각 |
 | `birth_date` | `date` | 허용 | — | 생년월일(선택 입력) |
 | `withdrawn_at` | `datetime` | 허용 | — | 탈퇴 시각. NULL이면 이용 중 |
@@ -129,10 +149,16 @@ erDiagram
 | `stock` | `int` | 불가 | `0` | 재고 수량. 주문 시 차감, 취소 시 복원 |
 | `image_path` | `varchar(255)` | 허용 | — | 이미지 경로. 쓰지 않음(사진은 `product_images`) |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 등록 시각 |
+| `paused_at` | `datetime` | 허용 | — | 판매자가 판매를 중지한 시각 |
+| `blocked_at` | `datetime` | 허용 | — | 관리자가 판매를 중지한 시각 |
+| `admin_note` | `varchar(300)` | 허용 | — | 관리자의 중지 사유 또는 수정 요청 |
+| `review_at` | `datetime` | 허용 | — | 판매자가 관리자에게 확인을 요청한 시각 |
 
 인덱스: `fk_products_category`(category_id), `fk_products_seller`(seller_id)
 
-주문되었거나 장바구니에 담긴 상품은 FK 때문에 삭제할 수 없다.
+`paused_at`과 `blocked_at`이 모두 비어 있어야 판매한다. 판매자는 `blocked_at`을, 관리자는 `paused_at`을 바꾸지 않는다. `seller_id`가 비어 있으면 관리자가 직접 관리하는 직영 상품이다.
+
+주문되었거나 장바구니에 담긴 상품은 FK 때문에 삭제할 수 없다. 앱은 주문이 없는 상품만 삭제하며 이때 장바구니에서 먼저 뺀다.
 
 ### 4.4 `orders` — 주문
 
@@ -143,7 +169,7 @@ erDiagram
 | `receiver_name` | `varchar(100)` | 허용 | — | 받는 사람 |
 | `receiver_phone` | `varchar(30)` | 허용 | — | 받는 사람 연락처 |
 | `receiver_address` | `varchar(255)` | 허용 | — | 배송 주소 |
-| `status` | `enum('pending', 'paid', 'shipped', 'done', 'cancelled', 'returned')` | 불가 | `pending` | 주문 상태(3장 참고) |
+| `status` | `enum('pending','paid','shipped','done','cancelled','returned','preparing')` | 불가 | `pending` | 주문 상태(3장 참고) |
 | `payment_method` | `varchar(20)` | 불가 | `mock` | 결제 방식. `mock` 모의결제, `toss` 토스페이먼츠, `free` 전액 할인 |
 | `total_amount` | `int` | 불가 | `0` | 최종 결제 금액(원) |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 주문 시각 |
@@ -157,8 +183,9 @@ erDiagram
 | `receiver_address2` | `varchar(100)` | 허용 | — | 상세주소 |
 | `delivery_note` | `varchar(100)` | 허용 | — | 배송 요청사항 |
 | `agreed_at` | `datetime` | 허용 | — | 주문 내용 확인·결제 동의 시각 |
-| `shipped_at` | `datetime` | 허용 | — | 발송 시각. 이 컬럼을 만들기 전 주문은 2026-12-23 적용 시각 |
+| `shipped_at` | `datetime` | 허용 | — | 배송 업체가 출발한 시각. 이 컬럼을 만들기 전 주문은 2026-12-23 적용 시각 |
 | `done_at` | `datetime` | 허용 | — | 구매확정 시각. 반품 기간(7일)의 기준 |
+| `refunded_amount` | `int` | 불가 | `0` | 지금까지 환불한 현금(원) |
 
 인덱스: `fk_orders_member`(member_id)
 
@@ -173,10 +200,15 @@ erDiagram
 | `product_id` FK | `int` | 불가 | — | 상품 → `products.id` |
 | `quantity` | `int` | 불가 | `1` | 수량 |
 | `unit_price` | `int` | 불가 | `0` | 주문 당시 단가(원) |
+| `coupon_share` | `int` | 불가 | `0` | 이 상품이 나눠 받은 쿠폰 할인 |
+| `points_share` | `int` | 불가 | `0` | 이 상품이 나눠 받은 적립금 사용액 |
+| `refunded_qty` | `int` | 불가 | `0` | 환불한 수량 |
 
 인덱스: `fk_oi_order`(order_id), `fk_oi_product`(product_id)
 
 상품명은 저장하지 않는다. 상품명을 바꾸면 과거 주문에도 바뀐 이름이 보인다.
+
+쿠폰과 적립금의 몫은 상품 금액에 비례해 정수로 나누며 합계가 할인액과 정확히 같다. 적립금이 상품 금액을 넘으면 넘은 만큼은 배송비에 쓴 것으로 본다.
 
 ### 4.6 `cart_items` — 장바구니
 
@@ -201,6 +233,9 @@ erDiagram
 | `rating` | `tinyint` | 불가 | — | 별점 1~5 (API에서 검사) |
 | `content` | `varchar(1000)` | 불가 | — | 내용. API에서 5~1000자로 제한 |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 작성 시각 |
+| `reply` | `varchar(1000)` | 허용 | — | 판매자 답글 |
+| `replied_at` | `datetime` | 허용 | — | 답글 시각. 답글을 지워도 남겨 두어 알림이 되풀이되지 않게 한다 |
+| `edited_at` | `datetime` | 허용 | — | 작성자가 마지막으로 고친 시각 |
 
 인덱스: `ix_review_product`(product_id), UNIQUE `uq_review`(member_id, product_id)
 
@@ -223,7 +258,7 @@ erDiagram
 | `id` **PK** | `int` | 불가 | 자동 증가 | 쿠폰 번호 |
 | `code` | `varchar(40)` | 불가 | — | 발급 코드 |
 | `name` | `varchar(100)` | 불가 | — | 이름 |
-| `type` | `enum('fixed', 'percent')` | 불가 | — | `fixed` 정액(원), `percent` 정률(%) |
+| `type` | `enum('fixed','percent')` | 불가 | — | `fixed` 정액(원), `percent` 정률(%) |
 | `value` | `int` | 불가 | — | 할인 값(원 또는 %) |
 | `min_amount` | `int` | 불가 | `0` | 최소 상품 금액(원) |
 | `max_discount` | `int` | 허용 | — | 최대 할인액(원). NULL이면 제한 없음 |
@@ -288,13 +323,13 @@ erDiagram
 | 컬럼 | 타입 | NULL | 기본값 | 설명 |
 |---|---|---|---|---|
 | `code` **PK** | `varchar(20)` | 불가 | — | 약관 코드: `terms`, `privacy_consent`, `age14`, `marketing`, `privacy` |
-| `version` **PK** | `varchar(20)` | 불가 | — | 버전(시행일) |
+| `version` **PK** | `varchar(20)` | 불가 | — | 버전. 시행일이며 같은 날 다시 고치면 `2026-12-23.2`처럼 붙인다 |
 | `title` | `varchar(100)` | 불가 | — | 제목 |
-| `kind` | `enum('required', 'optional', 'notice')` | 불가 | — | `required` 필수 동의, `optional` 선택 동의, `notice` 고지만 |
+| `kind` | `enum('required','optional','notice')` | 불가 | — | `required` 필수 동의, `optional` 선택 동의, `notice` 고지만 |
 | `content` | `mediumtext` | 불가 | — | 본문 |
 | `effective_at` | `datetime` | 불가 | — | 시행 시각 |
 
-시행 시각이 지난 가장 최근 버전을 쓴다. 약관을 바꿀 때는 기존 행을 고치지 않고 새 버전을 추가한다. 필수 약관의 새 버전이 시행되면 회원은 다음 접속 때 다시 동의해야 한다.
+시행 시각이 지난 가장 최근 버전을 쓴다. 시행 시각이 같으면 `version`이 큰 것을 쓴다. 지금 `privacy`는 `2026-12-23.2`, 나머지는 `2026-12-22`가 쓰인다. 약관을 바꿀 때는 기존 행을 고치지 않고 새 버전을 추가한다. 필수 약관의 새 버전이 시행되면 회원은 다음 접속 때 다시 동의해야 한다.
 
 ### 4.14 `member_agreements` — 약관 동의 이력
 
@@ -347,6 +382,7 @@ NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한�
 | `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
 | `product_id` FK | `int` | 불가 | — | 상품 → `products.id` |
 | `member_id` FK | `int` | 불가 | — | 작성 회원 → `members.id` |
+| `kind` | `enum('product','delivery','stock','etc')` | 불가 | `product` | 문의 유형 |
 | `content` | `varchar(1000)` | 불가 | — | 문의 내용 |
 | `secret` | `tinyint` | 불가 | `0` | 1이면 비밀글. 작성자와 판매자에게만 내용을 보낸다 |
 | `answer` | `varchar(1000)` | 허용 | — | 판매자 답변 |
@@ -355,7 +391,7 @@ NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한�
 
 인덱스: `fk_pq_member`(member_id), `ix_pq_product`(product_id, id)
 
-답변이 달리면 작성자가 지울 수 없다.
+답변이 달리면 작성자가 고치거나 지울 수 없다.
 
 ### 4.18 `payments` — 결제 시도
 
@@ -367,21 +403,27 @@ NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한�
 | `order_id` FK | `int` | 불가 | — | 주문 → `orders.id` |
 | `pg_order_id` | `varchar(64)` | 불가 | — | 결제사에 보내는 주문번호. 승인 멱등키로도 쓴다. 중복 불가 |
 | `payment_key` | `varchar(200)` | 허용 | — | 결제사 결제키. 중복 불가. 화면과 이력에 표시하지 않는다 |
-| `status` | `enum` | 불가 | `ready` | 아래 표 |
+| `status` | `enum('ready','confirming','unknown','done','failed','canceling','canceled','expired')` | 불가 | `ready` | 아래 표 |
 | `amount` | `int` | 불가 | — | 결제 금액 |
 | `method` | `varchar(50)` | 허용 | — | 토스페이, 네이버페이 등 |
 | `from_cart` | `tinyint` | 불가 | `0` | 1이면 승인 후 장바구니에서 뺀다 |
 | `cancel_try` | `int` | 불가 | `0` | 취소 요청 번호. 취소 멱등키에 쓴다 |
-| `fail_code`, `fail_message` | `varchar(100)`, `varchar(300)` | 허용 | — | 승인 또는 취소가 거절된 이유 |
-| `created_at`, `updated_at` | `datetime` | 불가 | 현재 시각 | 시도 시각, 마지막 처리 시각 |
-| `confirming_at`, `approved_at`, `canceled_at` | `datetime` | 허용 | — | 승인 요청·승인·취소 시각 |
+| `fail_code` | `varchar(100)` | 허용 | — | 승인 또는 취소가 거절된 코드 |
+| `fail_message` | `varchar(300)` | 허용 | — | 거절 이유. 구매자의 주문 화면에 보인다 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 시도 시각 |
+| `updated_at` | `datetime` | 불가 | 현재 시각 | 마지막 처리 시각 |
+| `confirming_at` | `datetime` | 허용 | — | 승인을 요청한 시각 |
+| `approved_at` | `datetime` | 허용 | — | 승인 시각 |
+| `canceled_at` | `datetime` | 허용 | — | 취소 시각 |
+| `canceled_amount` | `int` | 불가 | `0` | 지금까지 취소한 금액 |
+| `partial_ok` | `tinyint` | 불가 | `1` | 0이면 일부만 취소할 수 없는 결제 |
 
 | `status` | 뜻 |
 |---|---|
 | `ready` | 결제창을 연 상태. 승인을 요청한 적 없음 |
 | `confirming` / `unknown` | 승인 요청 중 / 결과를 몰라 조회로 확인 중 |
 | `done` / `failed` | 승인됨 / 거절됨 |
-| `canceling` / `canceled` | 취소 요청 중 / 취소됨 |
+| `canceling` / `canceled` | 취소 요청 중 / 전액 취소됨. 일부만 취소하면 `done`으로 돌아간다 |
 | `expired` | 승인 없이 끝남 |
 
 인덱스: `uq_pay_pg_order`, `uq_pay_key`, `ix_pay_order`(order_id, id), `ix_pay_status`(status, updated_at)
@@ -404,11 +446,12 @@ NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한�
 |---|---|---|---|---|
 | `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
 | `order_id` FK | `int` | 불가 | — | 주문 → `orders.id` |
-| `status` | `enum` | 불가 | `requested` | 아래 표 |
-| `reason` | `enum('damaged', 'wrong', 'quality', 'changed')` | 불가 | — | 파손, 다른 상품, 품질, 단순 변심 |
+| `status` | `enum('requested','collecting','refunding','refunded','rejected','withdrawn')` | 불가 | `requested` | 아래 표 |
+| `reason` | `enum('damaged','wrong','quality','changed')` | 불가 | — | 파손, 다른 상품, 품질, 단순 변심 |
 | `detail` | `varchar(500)` | 불가 | 빈 문자열 | 구매자가 쓴 내용 |
 | `admin_note` | `varchar(300)` | 허용 | — | 회수 안내 또는 거절 사유. 구매자에게 보인다 |
-| `created_at` / `updated_at` | `datetime` | 불가 | 현재 시각 | 신청 / 마지막 처리 시각 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 신청 시각 |
+| `updated_at` | `datetime` | 불가 | 현재 시각 | 마지막 처리 시각 |
 
 | 상태 | 의미 |
 |---|---|
@@ -425,48 +468,259 @@ NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한�
 | `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
 | `member_id` FK | `int` | 불가 | — | 받는 회원 → `members.id` |
 | `title` | `varchar(200)` | 불가 | — | 문구 |
-| `link` | `varchar(100)` | 불가 | — | 쇼핑몰 화면 주소(`#/orders` 등) |
+| `link` | `varchar(100)` | 불가 | — | 쇼핑몰 화면 주소. `#/orders/{번호}`, `#/my/questions/{번호}`, `#/my/reviews/{번호}`, `#/product/{번호}` 등 |
 | `created_at` | `datetime` | 불가 | 현재 시각 | 90일이 지나면 지운다 |
 | `read_at` | `datetime` | 허용 | — | 읽은 시각 |
+| `order_id` | `int` | 허용 | — | 주문 알림의 주문. 화면이 상품명을 찾는 데 쓴다. FK 없음 |
 
 인덱스: `ix_nt_member`(member_id, id), `ix_nt_created`(created_at)
 
 ### 4.22 `restock_alerts` — 재입고 알림 신청
 
-`member_id`, `product_id`(함께 **PK**, 각각 FK), `created_at`. 재고가 생기면 알림을 보내고 행을 지운다. 상품을 지우면 함께 지워진다.
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `member_id` **PK** FK | `int` | 불가 | — | 신청한 회원 → `members.id` |
+| `product_id` **PK** FK | `int` | 불가 | — | 상품 → `products.id`. 상품을 지우면 함께 지워진다 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 신청 시각 |
+
+인덱스: `fk_ra_product`(product_id)
+
+재고가 생기면 알림을 보내고 행을 지운다. 회원당 50개까지(API에서 검사).
 
 ### 4.23 `review_images` — 후기 사진
 
-`id` **PK**, `review_id` FK(후기를 지우면 함께 지워짐), `data` `mediumblob`(JPEG, 긴 변 1200px 이하), `created_at`. 후기마다 3장까지(API에서 검사). 인덱스: `ix_ri_review`(review_id, id)
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 사진 번호 |
+| `review_id` FK | `int` | 불가 | — | 후기 → `reviews.id`. 후기를 지우면 함께 지워진다 |
+| `data` | `mediumblob` | 불가 | — | JPEG, 긴 변 1200px 이하 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 올린 시각 |
+
+인덱스: `ix_ri_review`(review_id, id)
+
+후기마다 3장까지(API에서 검사).
 
 ### 4.24 `login_attempts` — 로그인 실패 기록
 
-`id` **PK**, `k` `char(64)`(계정·접속 주소의 SHA-256), `created_at`. 이메일과 주소를 그대로 저장하지 않으며 하루 뒤 지운다. 관리자 로그인도 이 표를 쓴다. 인덱스: `ix_la_key`(k, created_at), `ix_la_created`(created_at)
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `k` | `char(64)` | 불가 | — | 계정·접속 주소의 SHA-256. 이메일과 주소를 그대로 저장하지 않는다 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 실패 시각. 하루 뒤 지운다 |
 
-### 4.25 `shipments` — 배송사에 맡긴 배송
+인덱스: `ix_la_key`(k, created_at), `ix_la_created`(created_at)
 
-발송 처리할 때마다 한 줄이 생긴다. 2026-12-23 이전에 발송한 주문에는 없다.
+관리자 로그인도 이 표를 쓴다.
 
-| 컬럼 | 형식 | 설명 |
-|---|---|---|
-| `id` | `int` **PK** | QuickArrival에 보내는 주문 번호는 `order_id-id` |
-| `order_id` | `int` FK | `orders.id` |
-| `status` | `enum` | `queued` 접수 대기, `rejected` 접수 거절, `received` 접수, `assigned` 기사 배정, `out` 출발, `delivered` 완료, `failed` 실패, `cancelled` 취소 |
-| `tracking_no` | `varchar(12)` | QuickArrival 운송장 |
-| `reason` | `varchar(20)` | 배송 실패 사유 코드 |
-| `error` | `varchar(200)` | 접수 거절 사유나 마지막 통신 오류. 관리자 화면에만 표시 |
-| `tries`, `last_event` | `int` | 보낸 횟수, 마지막으로 반영한 상태 내역 번호 |
-| `created_at`, `updated_at` | `datetime` | |
+### 4.25 `shipments` — 배송 업체에 맡긴 배송
 
-인덱스: `ix_ship_order`(order_id, id), `ix_ship_status`(status, updated_at)
+배송을 요청할 때마다 한 줄이 생긴다. 2026-12-23 이전에 발송한 주문에는 없다. QuickArrival에 보내는 주문 번호는 `order_id-id`다.
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `order_id` FK | `int` | 불가 | — | 주문 → `orders.id` |
+| `courier` FK | `varchar(20)` | 불가 | — | 배송 업체 → `couriers.code`. 기본값이 없어 업체를 고르지 않으면 저장되지 않는다 |
+| `status` | `enum('queued','rejected','received','assigned','out','delivered','failed','cancelled','accepted')` | 불가 | `queued` | 아래 표 |
+| `tracking_no` | `varchar(12)` | 허용 | — | QuickArrival 운송장 |
+| `reason` | `varchar(20)` | 허용 | — | 배송 실패나 접수 거절의 사유 코드 |
+| `error` | `varchar(200)` | 허용 | — | 접수 거절 사유, 업체가 취소했다는 표시, 마지막 통신 오류. 판매자와 관리자에게만 보낸다 |
+| `tries` | `int` | 불가 | `0` | 보낸 횟수 |
+| `last_event` | `int` | 불가 | `0` | 마지막으로 반영한 상태 내역 번호 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 요청 시각 |
+| `updated_at` | `datetime` | 불가 | 현재 시각 | 마지막 처리 시각 |
+
+| `status` | 뜻 |
+|---|---|
+| `queued` | 전송 대기 |
+| `received` → `accepted` | 업체 확인 대기 → 접수 완료 |
+| `assigned` → `out` | 기사 배정 → 출발 |
+| `delivered` / `failed` | 완료 / 실패 |
+| `rejected` / `cancelled` | 접수 거절 / 취소 |
+
+인덱스: `ix_ship_order`(order_id, id), `ix_ship_status`(status, updated_at), `fk_ship_courier`(courier)
 
 ### 4.26 `courier_cursor` — 배송 상태를 받은 위치
 
-`id` **PK**(항상 1), `last_event` `int`. QuickArrival에서 마지막으로 받은 상태 내역 번호다.
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `tinyint` | 불가 | — | 항상 1 |
+| `last_event` | `int` | 불가 | — | QuickArrival에서 마지막으로 받은 상태 내역 번호 |
 
 ### 4.27 `shipment_events` — 배송 이력
 
-`id` **PK**(QuickArrival의 내역 번호), `shipment_id` FK → `shipments.id`, `status` `enum`(4.25에서 `queued`·`rejected` 제외), `reason` `varchar(20)`, `created_at` `datetime`(처리 시각, 분 단위). 인덱스: `ix_se_shipment`(shipment_id, id)
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | — | QuickArrival의 내역 번호를 그대로 쓴다 |
+| `shipment_id` FK | `int` | 불가 | — | 배송 → `shipments.id` |
+| `status` | `enum('received','assigned','out','delivered','failed','cancelled','accepted','rejected')` | 불가 | — | 4.25와 같고 `queued`만 없다 |
+| `reason` | `varchar(20)` | 허용 | — | 실패나 거절의 사유 코드 |
+| `created_at` | `datetime` | 불가 | — | 업체가 처리한 시각(분 단위) |
+
+인덱스: `ix_se_shipment`(shipment_id, id)
+
+### 4.28 `couriers` — 배송 업체
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `code` **PK** | `varchar(20)` | 불가 | — | 업체 코드 |
+| `name` | `varchar(50)` | 불가 | — | 화면에 보이는 이름 |
+| `active` | `tinyint` | 불가 | `1` | 0이면 고를 수 없다 |
+
+지금은 `quickarrival` 하나다. 업체를 추가하려면 이 표와 함께 전송 코드(`Shipments`, `DeliveryJob`)도 만들어야 한다.
+
+### 4.29 `product_logs` — 상품 변경 기록
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `product_id` | `int` | 불가 | — | 상품 번호. 상품을 지워도 기록이 남도록 FK를 두지 않는다 |
+| `product_name` | `varchar(200)` | 불가 | — | 그때의 상품명 |
+| `seller_id` | `int` | 허용 | — | 이 기록을 볼 판매자. 직영 상품이면 비어 있다. FK 없음 |
+| `actor` | `enum('seller','admin')` | 불가 | — | 처리한 쪽 |
+| `action` | `varchar(20)` | 불가 | — | 아래 표 |
+| `changes` | `mediumtext` | 허용 | — | 바뀐 항목. `[[이름, 전, 후], …]` JSON |
+| `reason` | `varchar(300)` | 허용 | — | 사유 또는 남긴 말 |
+| `seen_at` | `datetime` | 허용 | — | 판매자가 관리자의 조치를 본 시각 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 기록 시각 |
+| `admin_id` | `int` | 허용 | — | 처리한 관리자. 관리자 화면에만 보인다. 2026-12-23 이전 기록은 비어 있다. FK 없음 |
+
+| 처리한 쪽 | `action` |
+|---|---|
+| 판매자 | `create`, `edit`, `photo_add`, `photo_main`, `photo_delete`, `pause`, `resume`, `review`, `delete` |
+| 관리자 | `block`, `unblock`, `ask`, `close`, `category`, `seller`, `photo_delete`. 직영 상품에는 `create`, `edit`, `delete`도 남는다 |
+
+인덱스: `ix_plog_product`(product_id, id), `ix_plog_seller`(seller_id, actor, id). 담당 판매자를 바꾸면 이전 담당자와 새 담당자에게 한 줄씩 남긴다.
+
+### 4.30 `admin_users` — 관리자 계정
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `login` **UNIQUE** | `varchar(50)` | 불가 | — | 아이디. 대소문자를 구분한다 |
+| `name` | `varchar(50)` | 불가 | — | 기록에 남는 이름 |
+| `role` | `enum('owner','manager','support')` | 불가 | — | 최고 관리자, 운영, 상담 |
+| `password_hash` | `char(60)` | 불가 | — | bcrypt |
+| `must_change` | `tinyint(1)` | 불가 | `1` | 임시 비밀번호. 바꾸기 전에는 다른 화면을 쓸 수 없다 |
+| `active` | `tinyint(1)` | 불가 | `1` | 0이면 사용 중지. 계정은 지우지 않는다 |
+| `session_ver` | `int` | 불가 | `1` | 올리면 열려 있던 로그인이 끊긴다 |
+| `last_login_at` | `datetime` | 허용 | — | 마지막 로그인 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 만든 시각 |
+
+인덱스: UNIQUE `login`(login)
+
+쇼핑몰 회원(`members.role='admin'`)과는 관계가 없다.
+
+### 4.31 `admin_logs` — 관리자 작업 기록
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `bigint` | 불가 | 자동 증가 | 번호 |
+| `admin_id` | `int` | 허용 | — | 관리자. 없는 아이디로 로그인하거나 서버 명령이면 NULL. FK 없음 |
+| `admin_name` | `varchar(50)` | 불가 | — | 그때의 이름 |
+| `action` | `varchar(60)` | 불가 | — | `화면:단추`, 또는 `login`·`logout`·`view` |
+| `target_type` | `varchar(20)` | 허용 | — | 대상의 종류 |
+| `target_id` | `int` | 허용 | — | 대상의 번호. FK 없음 |
+| `result` | `enum('started','ok','failed','denied')` | 불가 | — | `started`로 남아 있으면 결과를 확인하지 못한 처리다 |
+| `detail` | `varchar(500)` | 불가 | 빈 문자열 | 비밀번호와 검색어는 적지 않는다 |
+| `ip` | `varchar(45)` | 불가 | — | 접속 주소 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 시각 |
+
+인덱스: `ix_al_admin`(admin_id, created_at), `ix_al_target`(target_type, target_id, id), `ix_al_time`(created_at)
+
+트리거 `admin_logs_keep`이 삭제를, `admin_logs_final`이 끝난 기록의 수정을 막는다. `TRUNCATE`와 표 삭제는 막지 못한다.
+
+### 4.32 `sellers` — 판매자와 사업자 정보
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `member_id` **PK** FK | `int` | 불가 | — | 회원 → `members.id` |
+| `shop_name` | `varchar(100)` | 불가 | — | 상호. 상품 화면의 판매자 이름 |
+| `owner_name` | `varchar(100)` | 허용 | — | 대표자 |
+| `biz_no` | `char(10)` | 허용 | — | 사업자등록번호. 비어 있으면 등록 전(심사 도입 전 판매자) |
+| `mail_order_no` | `varchar(50)` | 허용 | — | 통신판매업 신고번호 |
+| `phone` | `varchar(30)` | 허용 | — | 연락처 |
+| `postcode` | `char(5)` | 허용 | — | 사업장 우편번호 |
+| `address` | `varchar(255)` | 허용 | — | 사업장 주소 |
+| `address2` | `varchar(100)` | 허용 | — | 상세주소 |
+| `approved_at` | `datetime` | 불가 | 현재 시각 | 승인 시각 |
+| `suspended_at` | `datetime` | 허용 | — | 정지 시각. 정지하면 상품이 팔리지 않는다 |
+| `suspend_reason` | `varchar(500)` | 허용 | — | 정지 사유. 판매자에게 보인다 |
+| `closed_at` | `datetime` | 허용 | — | 종료 시각. 이때 `members.role`은 `customer` |
+
+인덱스: `ix_sl_biz`(biz_no)
+
+판매자 권한은 `members.role`로 판단한다. 같은 사업자등록번호는 API와 관리자 화면이 막는다(DB의 유일 조건은 아니다).
+
+### 4.33 `seller_applications` — 판매자 신청
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호 |
+| `member_id` FK | `int` | 불가 | — | 신청한 회원 → `members.id` |
+| `kind` | `enum('new','change')` | 불가 | — | 신규, 사업자 정보 변경 |
+| `status` | `enum('pending','approved','rejected','cancelled')` | 불가 | `pending` | 심사 중, 승인, 거절, 신청자가 취소 |
+| `shop_name` | `varchar(100)` | 불가 | — | 상호 |
+| `owner_name` | `varchar(100)` | 불가 | — | 대표자 |
+| `biz_no` | `char(10)` | 불가 | — | 사업자등록번호 |
+| `mail_order_no` | `varchar(50)` | 불가 | — | 통신판매업 신고번호 |
+| `phone` | `varchar(30)` | 불가 | — | 연락처 |
+| `postcode` | `char(5)` | 불가 | — | 사업장 우편번호 |
+| `address` | `varchar(255)` | 불가 | — | 사업장 주소 |
+| `address2` | `varchar(100)` | 불가 | 빈 문자열 | 상세주소 |
+| `intro` | `varchar(1000)` | 불가 | 빈 문자열 | 판매할 상품이나 변경 이유 |
+| `reason` | `varchar(500)` | 허용 | — | 거절 사유 |
+| `admin_id` | `int` | 허용 | — | 심사한 관리자. FK 없음 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 신청 시각 |
+| `decided_at` | `datetime` | 허용 | — | 심사하거나 취소한 시각 |
+
+인덱스: `ix_sa_member`(member_id, id), `ix_sa_status`(status, id)
+
+승인되지 않은 신청은 탈퇴할 때 지운다.
+
+### 4.34 `refunds` — 환불
+
+취소나 반품으로 돈을 돌려줄 때마다 한 행이 생긴다. 이 기능 전의 환불은 행이 없다.
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `id` **PK** | `int` | 불가 | 자동 증가 | 번호. 결제사 취소 멱등키 `{pg_order_id}-refund-{id}`에 쓴다 |
+| `order_id` FK | `int` | 불가 | — | 주문 → `orders.id` |
+| `payment_id` FK | `int` | 허용 | — | 결제 → `payments.id`. 결제사를 거치지 않으면(모의결제, 0원) NULL |
+| `return_id` FK | `int` | 허용 | — | 반품 → `return_requests.id` |
+| `kind` | `enum('cancel','return')` | 불가 | — | 취소, 반품 |
+| `status` | `enum('requested','done','failed')` | 불가 | `requested` | 결제사 결과를 기다림, 반영함, 결제사가 거절함 |
+| `amount` | `int` | 불가 | — | 돌려준 현금. 배송비를 더하고 반품 배송비를 뺀 값 |
+| `points` | `int` | 불가 | — | 돌려준 적립금 |
+| `shipping_fee` | `int` | 불가 | `0` | 돌려준 주문 배송비 |
+| `return_fee` | `int` | 불가 | `0` | 뺀 반품 배송비 |
+| `requested_by` | `enum('buyer','admin')` | 불가 | — | 요청한 쪽 |
+| `fail_code` | `varchar(100)` | 허용 | — | 거절 코드 |
+| `fail_message` | `varchar(300)` | 허용 | — | 거절 이유 |
+| `created_at` | `datetime` | 불가 | 현재 시각 | 요청 시각 |
+| `done_at` | `datetime` | 허용 | — | 끝난 시각 |
+
+인덱스: `ix_rf_order`(order_id, id), `ix_rf_payment`(payment_id, status). 한 결제에 진행 중인 환불은 하나다.
+
+### 4.35 `refund_items` — 환불한 상품
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `refund_id` **PK** FK | `int` | 불가 | — | 환불 → `refunds.id` |
+| `order_item_id` **PK** FK | `int` | 불가 | — | 주문 상품 → `order_items.id` |
+| `quantity` | `int` | 불가 | — | 환불한 수량 |
+| `amount` | `int` | 불가 | — | 이 상품의 현금 몫 |
+| `points` | `int` | 불가 | — | 이 상품의 적립금 몫 |
+
+### 4.36 `return_items` — 반품 신청 상품
+
+| 컬럼 | 타입 | NULL | 기본값 | 설명 |
+|---|---|---|---|---|
+| `return_id` **PK** FK | `int` | 불가 | — | 반품 → `return_requests.id` |
+| `order_item_id` **PK** FK | `int` | 불가 | — | 주문 상품 → `order_items.id` |
+| `quantity` | `int` | 불가 | — | 신청한 수량 |
+
+행이 없는 예전 반품은 남은 상품 전체로 본다.
 
 ## 5. 트랜잭션과 잠금
 
@@ -495,6 +749,16 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 6. `app/db/migrations/2026-12-23-phase5.sql`
 7. `app/db/migrations/2026-12-23-shipments.sql`
 8. `app/db/migrations/2026-12-23-shipment-events.sql`
+9. `app/db/migrations/2026-12-23-shipping-flow.sql`
+10. `app/db/migrations/2026-12-23-product-governance.sql`
+11. `app/db/migrations/2026-12-23-admin-accounts.sql`
+12. `app/db/migrations/2026-12-23-sellers.sql`
+13. `app/db/migrations/2026-12-23-feedback.sql`
+14. `app/db/migrations/2026-12-23-privacy-policy.sql`
+15. `app/db/migrations/2026-12-23-privacy-policy-2.sql`
+16. `app/db/migrations/2026-12-23-partial-refund.sql`
+
+`seed.sql`은 시험용 회원과 상품을 넣는다. 관리자 계정은 만들어지지 않으므로 admin 서버에서 따로 만든다.
 
 | 날짜 | 파일 | 내용 |
 |---|---|---|
@@ -506,3 +770,10 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 | 2026-12-23 | `migrations/2026-12-23-phase5.sql` | 주문에 `returned` 상태와 발송·구매확정 시각, 테이블 5개 추가 |
 | 2026-12-23 | `migrations/2026-12-23-shipments.sql` | 배송 연동 테이블 2개 추가 |
 | 2026-12-23 | `migrations/2026-12-23-shipment-events.sql` | 배송 이력 테이블 추가 |
+| 2026-12-23 | `migrations/2026-12-23-shipping-flow.sql` | 배송 업체 테이블, 배송 업체 열, 주문 `preparing`과 배송 `accepted` 상태 추가 |
+| 2026-12-23 | `migrations/2026-12-23-product-governance.sql` | 상품 판매 중지·관리자 요청 열 4개와 `product_logs` 추가 |
+| 2026-12-23 | `migrations/2026-12-23-admin-accounts.sql` | `admin_users`, `admin_logs`와 트리거 2개, `product_logs.admin_id` 추가 |
+| 2026-12-23 | `migrations/2026-12-23-sellers.sql` | `sellers`, `seller_applications`, `notices.order_id` 추가. 기존 알림의 문구와 주소 변환 |
+| 2026-12-23 | `migrations/2026-12-23-feedback.sql` | `reviews`에 `reply`, `replied_at`, `edited_at`, `product_questions`에 `kind` 추가 |
+| 2026-12-23 | `migrations/2026-12-23-privacy-policy.sql`, `-2.sql` | 개인정보 처리방침 새 버전 `2026-12-23`, `2026-12-23.2`. 구조는 바뀌지 않음 |
+| 2026-12-23 | `migrations/2026-12-23-partial-refund.sql` | 부분 환불. 테이블 3개와 `order_items` 열 3개, `orders` 열 1개, `payments` 열 2개 추가. 기존 주문의 몫 채움 |
