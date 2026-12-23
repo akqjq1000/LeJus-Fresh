@@ -1,6 +1,6 @@
 # QuickArrival API·DB 규격서
 
-> 버전 1.0 · 2026-12-23 · 소스와 격리 환경의 실제 응답을 기준으로 작성
+> 버전 1.2 · 2026-12-23 · 소스와 격리 환경의 실제 응답을 기준으로 작성
 > 함께 볼 문서: [배송 업무 기능 계획](../superpowers/plans/2026-12-23-quickarrival-delivery.md), 신선마켓 [API](API%20규격서.md)·[DB](DB%20규격서.md) 규격서
 
 ## 1. 개요
@@ -8,9 +8,10 @@
 | 항목 | 값 |
 |---|---|
 | 고객 화면 | `https://192.168.200.11/` (자체 서명 인증서. 80은 443으로 넘긴다) |
-| 직원 화면 | `https://192.168.200.11/staff/` |
-| API | `https://192.168.200.11/api/…` → qa-api `192.168.210.11:8080` (PHP 7.4) |
-| 연동 API | `/api/partner/…`. qa-web을 거치면 404. qa-api로 직접 온 요청만 받는다 |
+| 기사 화면 | `https://192.168.200.11/driver/` |
+| 관리자 화면 | `https://192.168.230.11/` (사내망에서만 접속) |
+| API | 고객·기사 `https://192.168.200.11/api/…`, 관리자 `https://192.168.230.11/api/…` → qa-api `192.168.210.11:8080` (PHP 7.4) |
+| 연동 API | `https://192.168.210.11:8443/api/partner/…` (TLS 1.2, 자체 서명 인증서). 신선마켓 shopapi만 접속할 수 있고 다른 경로는 403. 웹 서버를 거치면 404 |
 | DB | qa-db `192.168.220.11:3306`, MySQL 5.7, `qa_db` |
 | 형식 | JSON(UTF-8). 본문은 `Content-Type: application/json`, 100KB까지 |
 | 시각 | DB는 UTC, 응답은 한국 시간 `YYYY-MM-DD HH:MM` |
@@ -32,11 +33,13 @@
 | GET | `/api/health` | — | `{"status":"ok","db":"up"}`, DB가 끊기면 503 `"db":"down"` |
 | POST | `/api/track` | `trackingNo`(12자리), `phone`(뒤 4자리) | `trackingNo`, `status`, `receiverName`(가림), `sender`, `items`, `events[{status, reason, at}]` |
 
-운송장이 없을 때와 전화번호가 틀렸을 때 응답이 같다(404). 실패는 15분 동안 주소마다 30번, 운송장마다 10번으로 제한한다.
+`/api/track`은 qa-web에서만 쓸 수 있다. 운송장이 없을 때와 전화번호가 틀렸을 때 응답이 같다(404). 실패는 15분 동안 주소마다 30번, 운송장마다 10번으로 제한한다.
 
 ## 3. 직원 API
 
 로그인 쿠키 `QASESSION`(HttpOnly, Secure, SameSite=Strict)을 쓴다. 4시간 쓰지 않으면 끝난다.
+
+기사는 qa-web, 관리자는 qa-admin에서만 로그인한다. 다른 웹에서는 비밀번호가 맞아도 401이고 쿠키도 통하지 않는다. 권한이 "관리자"인 API를 qa-web에서 부르면 404다.
 
 | 메서드 | 경로 | 권한 | 요청 | 응답 |
 |---|---|---|---|---|
@@ -49,7 +52,7 @@
 | POST | `/api/staff/{id}` | 관리자 | `name, phone, active` | `ok`. 진행 중인 배송이 있는 기사는 멈출 수 없다(409) |
 | POST | `/api/staff/{id}/reset` | 관리자 | `{}` | `tempPassword` |
 | POST | `/api/deliveries/search` | 직원 | 관리자: `status, driver, q, page` | 관리자: `items, total, page, per, counts`. 기사: 내 배송 `items` |
-| GET | `/api/deliveries/{id}` | 직원 | — | 배송. 관리자에게는 `events` 포함 |
+| GET | `/api/deliveries/{id}` | 관리자 | — | 배송과 처리 내역 `events` |
 | POST | `/api/deliveries` | 관리자 | `sender` + 받는 사람 정보 | 201 `id, trackingNo` |
 | POST | `/api/deliveries/assign` | 관리자 | `ids`(1~100), `driverId` | `ok, count`. 하나라도 안 되면 모두 취소 |
 | POST | `/api/deliveries/{id}/status` | 담당 기사, 관리자 | `status`(`out`·`delivered`·`failed`), `reason`, `memo` | `id, status` |
@@ -59,7 +62,7 @@
 - **실패 사유**: `absent` 부재, `address` 주소 확인, `refused` 거절, `damaged` 파손, `other` 기타(메모 필수)
 - 기사에게 끝난 배송은 하루 동안 가린 이름과 결과만 보낸다.
 - 검색어에 이름과 전화번호가 들어가므로 검색은 접속 기록에 남지 않게 POST로 받는다.
-- 로그인 실패는 15분 동안 계정+주소 5번, 계정 20번, 주소 50번으로 제한한다.
+- 로그인 실패는 15분 동안 계정+주소 5번, 계정 20번, 주소 50번으로 제한한다. 계정별 횟수는 웹마다 따로 센다.
 
 **상태**: `received` → `assigned` → `out` → `delivered` 또는 `failed`. `failed`는 다시 배정할 수 있다. 취소(`cancelled`)는 관리자가 `received`·`assigned`·`failed`에서, 고객사가 `received`·`assigned`에서 할 수 있다.
 
@@ -88,7 +91,7 @@ POST
 | POST | `/api/partner/deliveries/{orderNo}/cancel` | `{}` | `orderNo, trackingNo, status`. 이미 취소했으면 그대로 200 |
 | GET | `/api/partner/events?after={id}` | 마지막으로 받은 `id` | `[{id, orderNo, trackingNo, status, reason, at}]` 200건까지. 기사 이름과 메모는 보내지 않는다. 5초 지난 변경부터 나온다 |
 
-키는 qa-api의 `/etc/quickarrival/partners.php`(root:apache 640)에만 있다. 신선마켓 쪽에는 아직 등록하지 않았다.
+키는 qa-api의 `/etc/quickarrival/partners.php`(root:apache 640)에만 있다. 신선마켓은 같은 키를 shopapi의 `/opt/tomcat/conf/quickarrival.properties`(root:tomcat 640)에 두고, 인증서는 `quickarrival.crt` 하나만 신뢰한다. 인증서는 2029-03-27에 만료된다. 새로 발급하면 shopapi의 파일도 함께 바꾼다.
 
 ## 5. DB
 

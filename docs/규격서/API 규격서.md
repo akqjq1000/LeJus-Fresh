@@ -1,6 +1,6 @@
 # 신선마켓 API 규격서
 
-> 버전 1.5 · 2026-12-23 · 운영에는 결제 키가 아직 없어 모의결제로 동작한다 · 소스와 격리 환경의 실제 응답을 기준으로 작성
+> 버전 1.6 · 2026-12-23 · 운영에는 결제 키가 아직 없어 모의결제로 동작한다 · 소스와 격리 환경의 실제 응답을 기준으로 작성
 > 함께 볼 문서: [DB 규격서](DB%20규격서.md)
 
 ## 1. 개요
@@ -486,7 +486,7 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 | `receiverName` | string | ✔ | 100자 이하 |
 | `receiverPhone` | string | ✔ | 국내 번호 |
 | `receiverPostcode` | string | ✔ | 숫자 5자리 |
-| `receiverAddress` | string | ✔ | 255자 이하 |
+| `receiverAddress` | string | ✔ | 5~255자 |
 | `receiverAddress2` | string | | 상세주소, 100자 이하 |
 | `deliveryNote` | string | | 배송 요청사항, 100자 이하 |
 | `agree` | boolean | ✔ | 주문 내용 확인과 결제 동의. `true`가 아니면 400 |
@@ -546,6 +546,12 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
     "method": "토스페이",
     "approved_at": "2026-12-23 00:16"
   },
+  "shipment": { // 최근 배송. 발송하지 않았거나 연동 전 주문은 이 항목이 없다
+    "status": "out", // DB 규격서 4.25
+    "tracking_no": "222196074539",
+    "reason": null, // 배송 실패 사유 코드
+    "updated_at": "2026-12-24 09:10"
+  },
   "returnable": false, // 지금 반품을 신청할 수 있는지
   "return_request": { // 최근 반품. 없으면 이 항목이 없다
     "status": "collecting", // DB 규격서 4.20
@@ -603,7 +609,9 @@ DB까지 연결되면 200, 연결하지 못하면 500과 `"status":"degraded","d
 
 마지막 결제 시도에서 45분이 지난 미결제 주문은 자동으로 취소된다.
 
-**POST `/api/internal/orders/{id}/cancel`** — 관리자 서버(`172.16.120.14`) 전용. 배송 중인 주문도 취소한다. 다른 주소에서 부르면 403이고 WAF에서도 막는다. 응답은 6.5와 같다.
+**POST `/api/internal/orders/{id}/cancel`** — 관리자 서버(`172.16.120.14`) 전용. 배송 중인 주문도 취소하며, 이때 QuickArrival의 배송을 먼저 취소한다. 기사가 출발했거나 배송이 끝났으면 409, 배송사의 응답을 받지 못하면 503이고 주문은 그대로 남는다. 다른 주소에서 부르면 403이고 WAF에서도 막는다. 응답은 6.5와 같다.
+
+**POST `/api/internal/orders/{id}/unship`** — 관리자 서버 전용. 배송을 취소하고 주문을 `paid`로 되돌린다. 오류: 409 배송중이 아님·이미 출발함, 503 배송사의 응답을 받지 못함
 
 ### 6.8 반품
 주문 전체를 반품한다. `shipped`이거나 구매확정 후 7일 안인 주문만, 주문마다 3번까지 신청할 수 있다.
@@ -775,7 +783,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | API | 요청 | 동작 | 오류 |
 |---|---|---|---|
 | GET `/api/addresses` | — | 조회 | 401 |
-| POST `/api/addresses` | `label`(50자), `receiverName`(100자), `receiverPhone`, `receiverPostcode`(숫자 5자리), `receiverAddress`(255자) 필수, `receiverAddress2`(100자), `isDefault` 선택 | 추가(201). 첫 배송지는 자동으로 기본이 된다 | 400, 409 10개 초과 |
+| POST `/api/addresses` | `label`(50자), `receiverName`(100자), `receiverPhone`, `receiverPostcode`(숫자 5자리), `receiverAddress`(5~255자) 필수, `receiverAddress2`(100자), `isDefault` 선택 | 추가(201). 첫 배송지는 자동으로 기본이 된다 | 400, 409 10개 초과 |
 | POST `/api/addresses/{id}/update` | 추가와 같음(`isDefault` 제외) | 수정 | 400, 404 |
 | POST `/api/addresses/{id}/default` | `{}` | 기본 배송지로 지정 | 404 |
 | POST `/api/addresses/{id}/delete` | `{}` | 삭제. 기본 배송지를 지우면 가장 최근 배송지가 기본이 된다 | 404 |
@@ -873,7 +881,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 ```
 
 ### GET `/api/seller/orders`
-내 상품이 든 최근 주문 200건. 결제하지 않은(`pending`) 주문은 나오지 않는다. 다른 판매자의 품목은 빼고 보낸다. 반품한 적이 있으면 `return_status`에 최근 반품 상태가 들어 있다. 받는 분 정보(`receiver_*`, `delivery_note`)는 `paid`·`shipped` 주문에만 들어 있다.
+내 상품이 든 최근 주문 200건. 결제하지 않은(`pending`) 주문은 나오지 않는다. 다른 판매자의 품목은 빼고 보낸다. 반품한 적이 있으면 `return_status`에 최근 반품 상태가, 발송했으면 `shipment`(6.4와 같음)가 들어 있다. 받는 분 정보(`receiver_*`, `delivery_note`)는 `paid`·`shipped` 주문에만 들어 있다.
 
 ```jsonc
 // 200
@@ -893,7 +901,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 ```
 
 ### POST `/api/seller/orders/{id}/ship`
-본문 `{}`. `paid` 주문을 `shipped`로 바꾼다. 응답 `{"id":31,"status":"shipped"}`. 오류: 404 내 상품이 없는 주문, 409 다른 판매자의 상품이 함께 있음(관리자가 처리) 또는 발송 대기 상태가 아님·결제 취소 처리 중
+본문 `{}`. `paid` 주문을 `shipped`로 바꾼다. 응답 `{"id":31,"status":"shipped"}`. 1분 안에 QuickArrival에 접수된다. 오류: 404 내 상품이 없는 주문, 409 다른 판매자의 상품이 함께 있음(관리자가 처리) 또는 발송 대기 상태가 아님·결제 취소 처리 중
 
 ### GET `/api/seller/reviews`
 내 상품의 최근 후기 200건. 필드는 `id`, `productId`, `name`, `rating`, `content`, `author`(가운데를 가린 이름), `created_at`, `images`(사진 번호 배열)
@@ -927,6 +935,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | 보안 | 이메일·휴대폰의 본인 확인을 하지 않는다 |
 | 보안 | WAF 오탐: SQL 단어가 든 문의·후기·상품 설명이 403으로 막힐 수 있다 |
 | 기능 | 결제는 테스트 결제(또는 모의결제)만 지원한다. 일부 상품만 취소·반품하는 기능, 교환, 웹훅 수신은 없다 |
+| 배송 | QuickArrival과 연결이 끊겨도 보낼 주문이 없으면 기록이 남지 않는다. 배송 상태가 오래 바뀌지 않으면 연결을 확인한다 |
 | 기능 | 상품·주문 목록에 페이지 나누기가 없다 |
 
 ## 부록. 관리자 화면 요청
@@ -937,7 +946,7 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 |---|---|---|---|
 | `index.php?days=7·30·90` | — | — | 처리할 일, 매출·주문·평균 금액·신규 회원과 직전 기간 비교, 일별 매출, 많이 팔린 상품, 최근 주문, 재고 부족 |
 | (모든 페이지) | — | `logout` | 로그아웃 |
-| `orders.php?status·q·from·to·page` | `ship` | `ids[]` | 주문 검색. 선택한 주문 일괄 발송 |
+| `orders.php?status·q·from·to·page` | `ship` | `ids[]` | 주문 검색. 선택한 주문 일괄 발송. `status=stuck`은 배송사가 거절하거나 취소한 주문 |
 | `order.php?id` | `paid`(발송 취소)·`shipped`·`done`·`cancelled` | — | 주문·결제 상세와 상태 변경. 결제 대기를 직접 결제완료로 바꿀 수 없다. 취소는 API 서버가 환불까지 처리한다. 취소 시 재고·쿠폰·적립금 복원, 구매확정 시 적립 |
 | `order.php?id` | `return_accept`, `return_reject`, `return_refund` | `note`(승인 안내·거절 사유, 300자) | 반품 회수 승인, 거절, 상품 확인 후 환불 |
 | `returns.php?tab·page` | — | — | 반품 목록: 처리할 반품, 환불 중, 끝난 반품 |
@@ -963,3 +972,4 @@ POST `/api/wishlist` 요청: `productId`, `on`(`true` 추가, `false` 해제). �
 | 2026-12-23 | 1.3: 판매자 주문·발송·현황·후기 API 추가. 상품 등록 시 상품정보 고시 6개 필수, 수정 시 분류 변경 가능. 관리자 화면 개편 |
 | 2026-12-23 | 1.4: 테스트 결제 승인·재결제·환불, 관리자용 내부 취소 API 추가. 주문 응답에 `payment` 추가 |
 | 2026-12-23 | 1.5: 반품, 알림, 재입고 알림, 후기 사진, 로그인 시도 제한(429) 추가 |
+| 2026-12-23 | 1.6: QuickArrival 배송 연동. 주문 응답에 `shipment`, 관리자용 발송 취소 API 추가. 배송지 주소는 5자 이상 |

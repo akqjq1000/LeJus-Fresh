@@ -1,6 +1,6 @@
 # 신선마켓 DB 규격서
 
-> 버전 1.2 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
+> 버전 1.3 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
 > 함께 볼 문서: [API 규격서](API%20규격서.md)
 
 ## 1. 개요
@@ -13,7 +13,7 @@
 | 문자셋 | `utf8mb4`, 테이블 정렬 `utf8mb4_unicode_ci` |
 | 접속 계정 | `fresh_admin` (`fresh_db` 전체 권한). 비밀번호는 문서에 적지 않는다 |
 | 접속하는 서버 | fresh-shopapi(`172.16.120.13`), admin(`172.16.120.14`) |
-| 테이블 | 24개. 트리거·저장 프로시저 없음 |
+| 테이블 | 26개. 트리거·저장 프로시저 없음 |
 
 **공통 규칙**
 - 금액은 모두 원 단위 `int`다.
@@ -50,6 +50,7 @@ erDiagram
   members ||--o{ product_questions : member_id
   products ||--o{ product_questions : product_id
   orders ||--o{ return_requests : order_id
+  orders ||--o{ shipments : order_id
   members ||--o{ notices : member_id
   members ||--o{ restock_alerts : member_id
   products ||--o{ restock_alerts : product_id
@@ -77,6 +78,7 @@ erDiagram
 - 취소: 승인된 결제는 환불이 끝난 뒤 취소한다. 재고, 쿠폰(`used_at`), 사용한 적립금을 복원한다.
 - 구매확정: `(total_amount - shipping_fee)`의 1%(원 미만 버림)를 적립한다.
 - 반품: 환불이 끝난 뒤 `returned`로 바꾼다. 쿠폰과 사용한 적립금을 복원하고 구매확정으로 준 적립금은 잔액 안에서 회수한다. 재고는 늘리지 않는다. 반품이 진행 중이면 다른 상태로 바꾸지 않는다.
+- 배송 중인 주문의 취소와 발송 취소: QuickArrival의 배송을 먼저 취소한다. 이미 출발했거나 확인하지 못하면 주문도 바꾸지 않는다.
 
 ## 4. 테이블
 
@@ -440,6 +442,27 @@ NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한�
 
 `id` **PK**, `k` `char(64)`(계정·접속 주소의 SHA-256), `created_at`. 이메일과 주소를 그대로 저장하지 않으며 하루 뒤 지운다. 관리자 로그인도 이 표를 쓴다. 인덱스: `ix_la_key`(k, created_at), `ix_la_created`(created_at)
 
+### 4.25 `shipments` — 배송사에 맡긴 배송
+
+발송 처리할 때마다 한 줄이 생긴다. 2026-12-23 이전에 발송한 주문에는 없다.
+
+| 컬럼 | 형식 | 설명 |
+|---|---|---|
+| `id` | `int` **PK** | QuickArrival에 보내는 주문 번호는 `order_id-id` |
+| `order_id` | `int` FK | `orders.id` |
+| `status` | `enum` | `queued` 접수 대기, `rejected` 접수 거절, `received` 접수, `assigned` 기사 배정, `out` 출발, `delivered` 완료, `failed` 실패, `cancelled` 취소 |
+| `tracking_no` | `varchar(12)` | QuickArrival 운송장 |
+| `reason` | `varchar(20)` | 배송 실패 사유 코드 |
+| `error` | `varchar(200)` | 접수 거절 사유나 마지막 통신 오류. 관리자 화면에만 표시 |
+| `tries`, `last_event` | `int` | 보낸 횟수, 마지막으로 반영한 상태 내역 번호 |
+| `created_at`, `updated_at` | `datetime` | |
+
+인덱스: `ix_ship_order`(order_id, id), `ix_ship_status`(status, updated_at)
+
+### 4.26 `courier_cursor` — 배송 상태를 받은 위치
+
+`id` **PK**(항상 1), `last_event` `int`. QuickArrival에서 마지막으로 받은 상태 내역 번호다.
+
 ## 5. 트랜잭션과 잠금
 
 API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다. 주문·취소·구매확정은 교착 상태를 막기 위해 아래 순서로 `FOR UPDATE` 잠금 또는 갱신을 한다. DB를 직접 다루는 코드를 추가할 때도 같은 순서를 지킨다.
@@ -447,7 +470,8 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 1. `members` (해당 회원)
 2. `orders` (해당 주문)
 3. `payments` (해당 주문의 최근 결제)
-4. `products` (id 오름차순)
+4. `shipments` (해당 주문의 최근 배송)
+5. `products` (id 오름차순)
 
 - 결제사를 부르기 전에 상태를 커밋해 잠금을 풀고, 응답은 새 트랜잭션에서 반영한다.
 
@@ -464,6 +488,7 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 4. `app/db/migrations/2026-12-22-phase3.sql`
 5. `app/db/migrations/2026-12-23-payments.sql`
 6. `app/db/migrations/2026-12-23-phase5.sql`
+7. `app/db/migrations/2026-12-23-shipments.sql`
 
 | 날짜 | 파일 | 내용 |
 |---|---|---|
@@ -473,3 +498,4 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 | 2026-12-23 | `migrations/2026-12-22-phase3.sql` | 생년월일·탈퇴, 우편번호·상세주소·배송 요청·주문 동의, 테이블 5개 추가 |
 | 2026-12-23 | `migrations/2026-12-23-payments.sql` | 결제 시도와 처리 이력 테이블 2개 추가 |
 | 2026-12-23 | `migrations/2026-12-23-phase5.sql` | 주문에 `returned` 상태와 발송·구매확정 시각, 테이블 5개 추가 |
+| 2026-12-23 | `migrations/2026-12-23-shipments.sql` | 배송 연동 테이블 2개 추가 |
