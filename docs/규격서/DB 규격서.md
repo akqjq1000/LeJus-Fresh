@@ -1,6 +1,6 @@
 # 신선마켓 DB 규격서
 
-> 버전 1.3 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
+> 버전 1.4 · 2026-12-23 · 운영 DB(`fresh_db`)의 실제 구조를 읽어 작성
 > 함께 볼 문서: [API 규격서](API%20규격서.md)
 
 ## 1. 개요
@@ -13,7 +13,7 @@
 | 문자셋 | `utf8mb4`, 테이블 정렬 `utf8mb4_unicode_ci` |
 | 접속 계정 | `fresh_admin` (`fresh_db` 전체 권한). 비밀번호는 문서에 적지 않는다 |
 | 접속하는 서버 | fresh-shopapi(`172.16.120.13`), admin(`172.16.120.14`) |
-| 테이블 | 26개. 트리거·저장 프로시저 없음 |
+| 테이블 | 27개. 트리거·저장 프로시저 없음 |
 
 **공통 규칙**
 - 금액은 모두 원 단위 `int`다.
@@ -51,6 +51,7 @@ erDiagram
   products ||--o{ product_questions : product_id
   orders ||--o{ return_requests : order_id
   orders ||--o{ shipments : order_id
+  shipments ||--o{ shipment_events : shipment_id
   members ||--o{ notices : member_id
   members ||--o{ restock_alerts : member_id
   products ||--o{ restock_alerts : product_id
@@ -463,6 +464,10 @@ NULL인 항목은 화면에 "판매자에게 문의해 주세요"로 표시한�
 
 `id` **PK**(항상 1), `last_event` `int`. QuickArrival에서 마지막으로 받은 상태 내역 번호다.
 
+### 4.27 `shipment_events` — 배송 이력
+
+`id` **PK**(QuickArrival의 내역 번호), `shipment_id` FK → `shipments.id`, `status` `enum`(4.25에서 `queued`·`rejected` 제외), `reason` `varchar(20)`, `created_at` `datetime`(처리 시각, 분 단위). 인덱스: `ix_se_shipment`(shipment_id, id)
+
 ## 5. 트랜잭션과 잠금
 
 API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다. 주문·취소·구매확정은 교착 상태를 막기 위해 아래 순서로 `FOR UPDATE` 잠금 또는 갱신을 한다. DB를 직접 다루는 코드를 추가할 때도 같은 순서를 지킨다.
@@ -489,6 +494,7 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 5. `app/db/migrations/2026-12-23-payments.sql`
 6. `app/db/migrations/2026-12-23-phase5.sql`
 7. `app/db/migrations/2026-12-23-shipments.sql`
+8. `app/db/migrations/2026-12-23-shipment-events.sql`
 
 | 날짜 | 파일 | 내용 |
 |---|---|---|
@@ -499,3 +505,4 @@ API의 새 쓰기 요청은 요청 하나를 한 트랜잭션으로 처리한다
 | 2026-12-23 | `migrations/2026-12-23-payments.sql` | 결제 시도와 처리 이력 테이블 2개 추가 |
 | 2026-12-23 | `migrations/2026-12-23-phase5.sql` | 주문에 `returned` 상태와 발송·구매확정 시각, 테이블 5개 추가 |
 | 2026-12-23 | `migrations/2026-12-23-shipments.sql` | 배송 연동 테이블 2개 추가 |
+| 2026-12-23 | `migrations/2026-12-23-shipment-events.sql` | 배송 이력 테이블 추가 |
